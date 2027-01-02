@@ -1,9 +1,12 @@
 """Offline consumer of a run-only research source through both transports."""
+from contextlib import closing
 import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
+import tempfile
 import time
 
 
@@ -65,14 +68,116 @@ def cited_run_turn(env, require, sent_request):
 
 
 def tool_run_turn(env, require, sent_request):
-    variables, key, _ = run_evidence(env, require)
+    variables, key, projection = run_evidence(env, require)
+    topic = "topic:ops"
+    original_answer = "Both steps completed."
+    db_uri = (env.root / "store" / "research.db").as_uri() + "?mode=ro"
+
+    def snapshot():
+        with closing(sqlite3.connect(db_uri, uri=True, timeout=1)) as db:
+            attempts = db.execute("SELECT * FROM attempts ORDER BY id").fetchall()
+            removals = db.execute("SELECT * FROM removals ORDER BY owner, thread").fetchall()
+        return dict(rows=env.rows(), receipts=env.receipts(), attempts=attempts,
+                    removals=removals, launches=env.launches())
+
+    def appended(before, after, label):
+        require(len(after) == len(before) + 1 and after[:-1] == before, f"one new {label}")
+        return after[-1]
+
+    def prompt(before, after, question):
+        launch = appended(before, after, "peer launch")
+        sent = sent_request(launch["stdin"])
+        require(sent["question"] == question and sent["snippets"] == [{"doc_key": key, "text": projection}],
+                f"run evidence prompt for {question!r}")
+        return launch["pid"]
+
+    def wire(result):
+        require(result.stderr == "" and result.stdout.endswith("\n") and result.stdout.count("\n") == 1,
+                f"expected one JSON line: {result}")
+        return result.stdout[:-1].encode()
+
+    def ask_attempt(before, after, revision, state, result_thread, reply, answer, bot_seq, attempt_id=None):
+        # requests are in insertion order, attempts are in primary-key order.
+        receipt = appended(before["receipts"], after["receipts"], "Ask receipt")
+        request_id, request_input = receipt[0], receipt[3]
+        require(receipt == (request_id, 7, 0, request_input, state, result_thread, reply, answer),
+                "Ask receipt fields")
+        require(attempt_id is None or request_id == attempt_id.encode(), "pending ID did not identify the Ask")
+        matches = [row for row in after["attempts"] if row[0] == request_id]
+        require(len(matches) == 1 and
+                [row for row in after["attempts"] if row[0] != request_id] == before["attempts"],
+                "one new attempt paired to the Ask")
+        attempt = matches[0]
+        started, expires = attempt[8:10]
+        require(attempt == (request_id, 7, ref.encode(), topic.encode(), revision, int(revision == 0),
+                            request_input, key.encode(), started, expires, state, b"", bot_seq),
+                "attempt fields and Ask linkage")
+        require(len(request_input) == 74 and 0 < started < expires, "attempt input and lease")
+        return receipt, attempt
+
+    def decision_receipt(before, after, op, result):
+        receipt = appended(before["receipts"], after["receipts"], "control receipt")
+        decision = wire(result)
+        require(receipt == (receipt[0], 7, op, decision, 2, ref.encode(), decision, b""),
+                "control receipt fields")
+        return receipt
+
+    public_turns = []
+
+    def published(before, result, question, answer, revision):
+        raw = wire(result)
+        require(json.loads(raw) == {"thread_ref": ref, "answer_markdown": answer,
+                                   "citations": [key], "drone_refs": []}, "cited run reply")
+        after = snapshot()
+        prompt(before["launches"], after["launches"], question)
+        user_seq = 2 * revision
+        ask_attempt(before, after, revision, 2, ref.encode(), raw, answer.encode(), user_seq + 1)
+        ref_bytes = ref.encode()
+        rows = before["rows"]
+        turns = sorted(rows["turns"] + [(7, ref_bytes, user_seq, 0, question.encode(), b"", b""),
+                                        (7, ref_bytes, user_seq + 1, 1, answer.encode(), key.encode(), b"")])
+        if revision == 0:
+            added = [row for row in after["rows"]["threads"] if row[:2] == (7, ref_bytes)]
+            require(len(added) == 1, "new run thread")
+            created = added[0][5]
+            require(created > 0, "run thread creation timestamp")
+            threads = sorted(rows["threads"] + [(7, ref_bytes, topic.encode(), 0, 0, created, 0, 0, 1)])
+        else:
+            threads = [row[:-1] + (revision + 1,) if row[:2] == (7, ref_bytes) else row
+                       for row in rows["threads"]]
+        require(after["rows"] == dict(rows, threads=threads, turns=turns) and
+                after["removals"] == before["removals"], "published pair and thread revision")
+        public_turns.extend([
+            {"seq": user_seq, "role": "User", "text": question, "cited_doc_keys": [], "drone_id": None},
+            {"seq": user_seq + 1, "role": "Bot", "text": answer, "cited_doc_keys": [key], "drone_id": None},
+        ])
+        return after
+
+    def shown_history(shown):
+        require(shown["thread_ref"] == ref and shown["topic"] == topic and shown["status"] == "Open"
+                and shown["turns"] == public_turns, "reopened cited history")
+
+    baseline = snapshot()
+    ordinary, = baseline["rows"]["threads"]
+    owner, ordinary_ref, ordinary_topic, status, failed, *_, ordinary_revision = ordinary
+    require((owner, status, failed) == (7, 0, 0), "ordinary open thread positive control")
+    ordinary_page = {"thread_ref": ordinary_ref.decode(), "topic": ordinary_topic.decode(),
+                     "status": "Open", "revision": ordinary_revision}
     request = {"operation": "askRun", "run": "7", "question": "which steps", "topic": "ops"}
-    cli = json.loads(env.ok("research", "ask", "which steps", "--run", "7", "--topic", "ops",
-                            "--output", "json", env=variables).stdout)
-    request["thread"] = cli["thread_ref"]
-    continued = json.loads(env.ok("research", "--tool", env=variables, stdin=json.dumps(request)).stdout)
+    result = env.ok("research", "ask", "which steps", "--run", "7", "--topic", "ops",
+                    "--output", "json", env=variables)
+    cli = json.loads(result.stdout)
+    ref = cli["thread_ref"]
+    require(ref != ordinary_page["thread_ref"], "CLI run ask reused the ordinary thread")
+    first = published(baseline, result, request["question"], original_answer, 0)
+    request["thread"] = ref
+    result = env.ok("research", "--tool", env=variables, stdin=json.dumps(request))
+    continued = json.loads(result.stdout)
     require(continued == cli and continued["citations"] == [key], "tool did not continue the CLI thread")
-    require(env.show(cli["thread_ref"])["turns"][-1]["cited_doc_keys"] == [key], "tool citation after reopen")
+    second = published(first, result, request["question"], original_answer, 1)
+    reopened = env.show(cli["thread_ref"])
+    require(reopened["turns"][-1]["cited_doc_keys"] == [key], "tool citation after reopen")
+    shown_history(reopened)
     denied = dict(variables, NOKO_RESEARCH_WRITE="0")
     before = env.launches()
     error = env.refused("unavailable", "research", "--tool", env=denied, stdin=json.dumps(request))
@@ -86,6 +191,162 @@ def tool_run_turn(env, require, sent_request):
         require(json.loads(error.stderr) == {"code": "invalid_request"}, "typed malformed input")
     error = env.refused("limit", "research", "--tool", stdin=" " * (512 * 1024 + 1), env=variables)
     require(json.loads(error.stderr) == {"code": "limit"} and env.launches() == before, "tool limit launched")
+    require(snapshot() == second, "tool refusals changed saved rows")
+
+    different = dict(request, question="Which step came last?")
+    answer = "The last step was last."
+    env.answer(answer, cited=[key])
+    result = env.ok("research", "--tool", env=variables, stdin=json.dumps(different))
+    settled = published(second, result, different["question"], answer, 2)
+    shown_history(env.show(ref))
+    revision = 3
+    run_page = {"thread_ref": ref, "topic": topic, "status": "Open", "revision": revision}
+    page = json.loads(env.ok("research", "--list", env=variables).stdout)
+    require(page == {"threads": sorted([ordinary_page, run_page], key=lambda row: row["thread_ref"]),
+                     "next_cursor": None}, "both threads visible after reopen")
+    require(snapshot() == settled, "public reads changed saved rows")
+
+    marker_key = "run-tool-held"
+    marker = env.root / "agenthome" / f"launch-{marker_key}"
+    release = env.root / "agenthome" / f"release-{marker_key}"
+    require(not marker.exists() and not release.exists(), "held peer markers must be fresh")
+    env.script({"action": "gate", "key": marker_key, "text": json.dumps({
+        "answer_markdown": "A late cited answer.", "cited_doc_keys": [key],
+        "needs_research_drone": False, "research_plan": "",
+    })})
+    held = dict(request, question="Can this cited answer still be cancelled?")
+    command = [env.binary, "research"]
+    home = env.root / "home"
+
+    def remaining(limit):
+        seconds = deadline - time.monotonic()
+        require(seconds > 0, "held tool exceeded its 30 s deadline")
+        return min(limit, seconds)
+
+    def control(*args):
+        return subprocess.run([*command, *args], env=variables, cwd=home, capture_output=True,
+                              text=True, timeout=remaining(5))
+
+    def peer_gone(pid):
+        require(type(pid) is int and pid > 0, "invalid peer PID")
+        try:
+            os.kill(pid, 0)  # Existence probe only.
+        except ProcessLookupError:
+            return
+        raise AssertionError(f"held tool did not reap its peer {pid}")
+
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", dir=env.root / "tmp") as stdin:
+        json.dump(held, stdin)
+        stdin.seek(0)
+        drained = False
+        peer_pid = None
+        process = subprocess.Popen([*command, "--tool"], stdin=stdin, env=variables, cwd=home,
+                                   text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            marker_pid = wait_for_agent(env, process, marker_key, require)
+            deadline = time.monotonic() + 30
+            live = snapshot()
+            launched_pid = prompt(settled["launches"], live["launches"], held["question"])
+            require(marker_pid > 0 and marker_pid == launched_pid,
+                    "held marker PID differs from the new peer launch")
+            peer_pid = marker_pid
+            require(process.poll() is None, "tool exited before the held controls")
+
+            pending = control("--pending", ref)
+            require(pending.returncode == 0, f"pending failed: {pending}")
+            pending_value = json.loads(wire(pending))
+            require(set(pending_value) == {"attempts"} and isinstance(pending_value["attempts"], list)
+                    and len(pending_value["attempts"]) == 1,
+                    "exactly one pending attempt")
+            attempt_id, = pending_value["attempts"]
+            require(isinstance(attempt_id, str) and attempt_id, "pending attempt has no ID")
+            ask, attempt = ask_attempt(settled, live, revision, 1, b"", b"", b"", None, attempt_id)
+            require(live["rows"] == settled["rows"] and live["removals"] == settled["removals"],
+                    "live tool changed published history")
+
+            busy = control("--remove", ref)
+            require(busy.returncode == 1 and busy.stdout == "" and
+                    "research conversation is busy" in busy.stderr, f"live removal was not refused: {busy}")
+            require(snapshot() == live and process.poll() is None, "busy removal changed the live tool")
+            print("three cited appends and one held tool attempt positive controls passed", flush=True)
+
+            cancel_args = ("--cancel", ref, "--attempt", attempt_id)
+            cancelled = control(*cancel_args)
+            require(cancelled.returncode == 0 and json.loads(wire(cancelled)) ==
+                    {"thread_ref": ref, "attempt": attempt_id, "revision": revision, "outcome": "cancelled"},
+                    f"cancel decision: {cancelled}")
+            out, err = process.communicate(timeout=remaining(10))
+            drained = True
+            require(time.monotonic() <= deadline, "held tool exceeded its 30 s deadline")
+            require(process.returncode == 1 and out == "" and json.loads(err) == {"code": "cancelled"},
+                    f"cancelled tool streams: {out!r} {err!r}")
+            peer_gone(peer_pid)
+        except BaseException as failure:
+            try:
+                try:
+                    if not drained:
+                        if process.poll() is None:
+                            release_agent(env, process, marker_key)
+                        else:
+                            process.communicate(timeout=5)
+                except (OSError, subprocess.TimeoutExpired) as cleanup:
+                    failure.add_note(f"Held tool release or drain: {cleanup}")
+                    if process.poll() is None:
+                        process.terminate()
+                    try:
+                        process.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.communicate(timeout=5)
+            except Exception as cleanup:
+                failure.add_note(f"Held tool cleanup: {cleanup}")
+            try:
+                launches = env.launches()
+                prior_launches = settled["launches"]
+                require(launches[:len(prior_launches)] == prior_launches, "peer launch log changed during cleanup")
+                fresh_pids = [launch["pid"] for launch in launches[len(prior_launches):]]
+                for pid in fresh_pids:
+                    peer_gone(pid)
+                if peer_pid is None and marker.exists():
+                    require(int(marker.read_text().strip()) in fresh_pids, "unverified peer marker during cleanup")
+            except Exception as cleanup:
+                failure.add_note(f"Held peer cleanup: {cleanup}")
+            raise
+        finally:
+            process.stdout.close()
+            process.stderr.close()
+
+    after_cancel = snapshot()
+    # Only the held Ask and its attempt may change during cancellation.
+    failed_ask = ask[:4] + (3,) + ask[5:]
+    before_decision = dict(live, receipts=live["receipts"][:-1] + [failed_ask])
+    cancel_receipt = decision_receipt(before_decision, after_cancel, 3, cancelled)
+    stopped = attempt[:10] + (3, cancel_receipt[0], None)
+    require(after_cancel == dict(before_decision, receipts=before_decision["receipts"] + [cancel_receipt],
+                                 attempts=[stopped if row[0] == attempt[0] else row for row in live["attempts"]]),
+            "cancel did not preserve the published pairs and link the failed Ask")
+    pending = env.ok("research", "--pending", ref, env=variables)
+    require(json.loads(wire(pending)) == {"attempts": []}, "cancel left a pending attempt")
+    retry = env.ok("research", *cancel_args, env=variables)
+    require(retry.stdout == cancelled.stdout and snapshot() == after_cancel, "cancel retry changed its decision")
+
+    removed = env.ok("research", "--remove", ref, env=variables)
+    require(json.loads(wire(removed)) == {"thread_ref": ref, "revision": revision, "outcome": "removed"},
+            "remove decision")
+    after_remove = snapshot()
+    remove_receipt = decision_receipt(after_cancel, after_remove, 4, removed)
+    require(after_remove == dict(after_cancel, receipts=after_cancel["receipts"] + [remove_receipt],
+                                 removals=after_cancel["removals"] + [(7, ref.encode(), revision, remove_receipt[0])]),
+            "removal did not preserve cited history and retain its receipt")
+    retry = env.ok("research", "--remove", ref, env=variables)
+    require(retry.stdout == removed.stdout and snapshot() == after_remove, "remove retry changed its decision")
+    page = json.loads(env.ok("research", "--list", env=variables).stdout)
+    require(page == {"threads": [ordinary_page], "next_cursor": None}, "removed thread remains visible")
+    env.refused("not found", "research", "show", ref, env=variables)
+    env.answer(original_answer, cited=[key])
+    error = env.refused("unavailable", "research", "--tool", env=variables, stdin=json.dumps(request))
+    require(json.loads(error.stderr) == {"code": "unavailable"} and snapshot() == after_remove,
+            "hidden thread tool ask changed saved state or launched")
 
 
 def wait_for_agent(env, process, key, require):
