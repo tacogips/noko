@@ -1201,12 +1201,19 @@ class PortableDirectOriginTests(unittest.TestCase):
         self.assertEqual(len(self.solves), 2)
 
     def test_bootstrap_and_excluded_settings_do_not_widen_witness(self):
+        import sys
+
+        helper = Path(__file__).resolve().parents[1]
+        with patch.object(sys, "path", [str(helper), *sys.path]):
+            import check_modes
+
+        optimized_flag, = check_modes.given(("-o:speed",))
         self.statuses = [0]
         self.invoke(self.a)
         bootstrap = self.bootstrap(self.b)
         original = formal_evidence.read(bootstrap)
         for delta in (dict(pin="other"), dict(sources={"main.odin": "other"}),
-                      dict(mode="-o:speed"), dict(recipe="other"),
+                      dict(mode=optimized_flag), dict(recipe="other"),
                       dict(odin=["odin", "other compiler", "version"]),
                       dict(odin=["odin", "compiler digest", "other version"])):
             with self.subTest(delta=delta):
