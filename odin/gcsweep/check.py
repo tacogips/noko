@@ -27,7 +27,7 @@ SPEC = "odin/gcsweep/model.qnt"
 PROOF = "odin/gcsweep/proofs/GcSweep.lean"
 NAMED = ["boundary", "stale", "busy", "pinned", "grace", "preview", "retry", "unverified", "cap",
          "limit", "survey"]
-PURE_TESTS, READER_TESTS = 13, 4
+PURE_TESTS, READER_TESTS = 15, 5
 RESERVED_TESTS = ["service_reserved_keeps_the_gc_command",
                   "service_serve_reserved_names_have_no_repeats"]
 SEED = "12345"
