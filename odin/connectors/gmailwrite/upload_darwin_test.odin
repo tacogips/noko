@@ -153,7 +153,7 @@ script_send :: proc(env: ^gmail.Env, permit: Permit, c: Call) -> (resp: transpor
 @(test)
 an_unread_308_is_a_lost_answer :: proc(t: ^testing.T) {
 	ADDRESS :: LOCATION_PREFIX + "messages/send?uploadType=resumable&upload_id=canary-session"
-	MESSAGE :: "abcde"
+	MESSAGE :: string("abcde")
 	DATA :: "bytes 0-4/5"
 	QUESTION :: "bytes */5"
 	bad_request := Scripted{http = 400, status = 400, outcome = .Refused, pst = .Http}
