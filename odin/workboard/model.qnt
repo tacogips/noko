@@ -194,17 +194,12 @@ module model {
     all { cur' = d.s, prev' = cur, inp' = a, status' = d.st }
   }
 
+  // The guards come before the values they do not need. Quint tries the next
+  // value of every choice made above a false guard.
   action step = {
     nondet k = 0.to(19).oneOf()
     nondet i = 1.to(3).oneOf()
     nondet j = 1.to(3).oneOf()
-    nondet tp = 1.to(2).oneOf()
-    nondet par = 0.to(3).oneOf()
-    nondet st = 0.to(10).oneOf()
-    nondet noise = 0.to(39).oneOf()
-    val ver = if (noise == 0 and cur.ver > 0) cur.ver - 1 else cur.ver
-    val cut = if (noise >= 1 and noise <= 7) noise else 0
-    val rev = if (noise == 8) cur.t[i-1].rev + 1 else cur.t[i-1].rev
     val op = if (k < 4) "create" else if (k < 8) "status" else if (k < 10) "move"
       else if (k == 10) "unplace" else if (k < 13) "locate" else if (k == 13) "unlocate"
       else if (k < 16) "comment" else if (k < 18) "promote" else if (k == 18) "reopen" else "status"
@@ -213,8 +208,19 @@ module model {
       op == "locate" implies cur.t[i-1].loc.length() < 2,
       op == "comment" implies not(cur.c.present),
       op == "promote" implies cur.t[j-1].id == 0,
-      act(mk(op, i, tp, par, if (op == "promote") j else st, rev, ver, cut))
+      command(op, i, j)
     }
+  }
+
+  action command(op: str, i: int, j: int): bool = {
+    nondet tp = 1.to(2).oneOf()
+    nondet par = 0.to(3).oneOf()
+    nondet st = 0.to(10).oneOf()
+    nondet noise = 0.to(39).oneOf()
+    val ver = if (noise == 0 and cur.ver > 0) cur.ver - 1 else cur.ver
+    val cut = if (noise >= 1 and noise <= 7) noise else 0
+    val rev = if (noise == 8) cur.t[i-1].rev + 1 else cur.t[i-1].rev
+    act(mk(op, i, tp, par, if (op == "promote") j else st, rev, ver, cut))
   }
 
   pure def promotedLive(s: State): bool = if (s.c.promoted == 0) true else s.t[s.c.promoted-1].id != 0

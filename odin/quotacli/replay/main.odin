@@ -108,6 +108,9 @@ apply_step :: proc(s: ^State, a: Action) -> bool {
 		ok := route != .Invalid && source != .Invalid && quota.supported(key)
 		v.phase = "Selected" if ok else "Refused"
 		v.disposition = "none" if ok else "rejected"
+	case "idle":
+		// An ended invocation stays as it is.
+		if v.phase != "Published" && v.phase != "Failed" && v.phase != "Refused" {return false}
 	case "read_fail":
 		v.phase = "Failed"
 		v.disposition = "rejected"

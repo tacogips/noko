@@ -79,7 +79,21 @@ module model {
       else { ...s, phase: "Failed", acquisitions: 1, disposition: "rejected" })
   }
 
-  action step = {
+  // An ended invocation keeps one step that changes nothing. Without it Quint
+  // would try every combination of inputs before it ends a run.
+  action idle = all {
+    s.phase != "Start", s.phase != "Selected",
+    record("idle", noInp, s)
+  }
+
+  // Each action chooses only the values that it uses.
+  action pickAny = {
+    nondet r = oneOf(Set("claude", "codex", "gemini", "antigravity", "muse", "kiro"))
+    nondet so = oneOf(Set("oauth", "wham", "session", "status", "allowance", "text"))
+    pick(r, so)
+  }
+
+  action settleAny = {
     nondet r = oneOf(Set("claude", "codex", "gemini", "antigravity", "muse", "kiro"))
     nondet so = oneOf(Set("oauth", "wham", "session", "status", "allowance", "text"))
     nondet code = oneOf(Set("Ok", "Malformed", "Missing", "Oversize"))
@@ -92,12 +106,14 @@ module model {
     nondet cr = oneOf(Set(true, false))
     nondet rp = oneOf(Set(true, false))
     nondet rs = oneOf(Set(0, 4, 5, 6))
-    any {
-      pick(r, so), readFail,
-      settle({ route: r, source: so, code: code, ticket_ok: t, agree: a, clean: c, key_ok: k,
-               fresh: f, windows: w, credits: cr, reset_present: rp, reset: rs, received: 5 })
-    }
+    settle({ route: r, source: so, code: code, ticket_ok: t, agree: a, clean: c, key_ok: k,
+             fresh: f, windows: w, credits: cr, reset_present: rp, reset: rs, received: 5 })
   }
+
+  action step =
+    if (s.phase == "Start") pickAny
+    else if (s.phase == "Selected") any { readFail, settleAny }
+    else idle
 
   def safe = and {
     s.launches == 0,
