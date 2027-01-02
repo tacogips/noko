@@ -1,0 +1,42 @@
+noko ai quota: inspect one provider quota response offline.
+
+usage:
+  noko ai quota --route ROUTE --source SOURCE
+  noko ai quota --help | -h
+
+Reads exactly one response from standard input until EOF, at most 65536 bytes.
+It never starts a model, a process or a network call, never reads files, the
+environment or credentials, and never asks for a login. Input is untrusted.
+The result describes that one sample only. It does not authenticate an account,
+grant model access or predict future availability.
+
+routes and sources (the caller asserts where the response came from):
+  claude oauth        claude usage JSON
+  codex wham          codex usage JSON
+  codex session       codex session JSON with observed_ms
+  gemini status       status JSON for product antigravity
+  antigravity status  status JSON for product antigravity
+  kiro text           kiro usage text
+  muse allowance      muse allowance JSON
+
+output: one compact JSON line on standard output.
+  keys: route, source, observed_ms, received_ms, freshness, any_limit_hit,
+  earliest_reset_ms, windows, credits
+  freshness is fresh or stale. A stale sample stays visible and nothing is
+  advanced, so check it. Percentages are millionths of a percentage point,
+  credit amounts are millionths of the named unit, times are Unix milliseconds.
+  Overage shows as used_percent above 100000000. null means unknown or absent.
+  Zero, false and epoch zero are real values. expired is true when reset_ms is
+  at or before received_ms and null without a reset.
+time: received_ms is the clock of this process, never a timestamp in the data.
+  Input must finish within 10000 ms. Age above 300000 ms makes a sample stale.
+
+exit codes:
+  0 success or help
+  1 failure, with only "noko ai quota: CODE" on standard error
+  2 usage error (usage) or incompatible route and source (unsupported)
+Scripts must check the exit status.
+
+examples with synthetic data:
+  printf '%s\n' '{"five_hour":{"utilization":0}}' | noko ai quota --route claude --source oauth
+  printf '%s\n' 'Trial credits: 25/100' | noko ai quota --route kiro --source text

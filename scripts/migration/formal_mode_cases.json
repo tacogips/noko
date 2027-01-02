@@ -1,0 +1,9 @@
+{
+  "duplicate": "-o:speed",
+  "expectations": [
+    [null, "none|-o:none|-o:none"],
+    ["", "none|-o:none|-o:none"],
+    ["1", "none speed|-o:speed|"],
+    ["speed", null]
+  ]
+}

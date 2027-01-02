@@ -1,0 +1,82 @@
+#+build darwin
+package main
+
+// Fixture process only. Set once before production command parsing or workers.
+// The process owns these roots and endpoint grants through all client closes.
+import "core:crypto/cert_store"
+import "core:os"
+import "core:strconv"
+import "core:strings"
+import "core:sys/posix"
+import approot "../../approot"
+import auth "../../connectors/auth"
+import google "../../connectors/google"
+import secret "../../connectors/secret"
+import transport "../../connectors/transport"
+
+@(private)
+productivity_fixture_hosts :: [6]string{
+	"oauth2.googleapis.com", "docs.googleapis.com", "sheets.googleapis.com",
+	"www.googleapis.com", "gmail.googleapis.com", "upload.googleapis.com",
+}
+
+@(private)
+productivity_fixture_roots: cert_store.Store
+@(private)
+productivity_fixture_grants: [len(productivity_fixture_hosts)]transport.Test_Grant
+@(private)
+productivity_fixture_setup: transport.Test_Setup
+
+@(private)
+productivity_fixture_install :: proc() -> bool {
+	root := os.get_env("PRODUCTIVITY_FIXTURE_PKI", context.temp_allocator)
+	ports := os.get_env("PRODUCTIVITY_FIXTURE_PORTS", context.temp_allocator)
+	if root == "" || ports == "" {return false}
+	remaining := ports
+	cert_store.init(&productivity_fixture_roots)
+	installed := false
+	defer if !installed {cert_store.destroy(&productivity_fixture_roots)}
+	for host, i in productivity_fixture_hosts {
+		port_text, more, rest := strings.partition(remaining, ",")
+		if (more != "") != (i + 1 < len(productivity_fixture_hosts)) {return false}
+		remaining = rest
+		port, valid := strconv.parse_i64(port_text)
+		if !valid || port < 1 || port > 65535 {return false}
+		path, joined := strings.concatenate({root, "/", host, "/pki/ca.pem"}, context.temp_allocator)
+		if joined != nil {return false}
+		pem, err := os.read_entire_file(path, context.allocator)
+		if err != nil {return false}
+		defer delete(pem)
+		if cert_store.append_pem(&productivity_fixture_roots, pem) != nil {return false}
+		productivity_fixture_grants[i] = {host = host, address = {127, 0, 0, 1}, port = u16(port)}
+	}
+	productivity_fixture_setup = {grants = productivity_fixture_grants[:], roots = &productivity_fixture_roots}
+	transport.productivity_fixture_setup = &productivity_fixture_setup
+	installed = true
+	return true
+}
+
+@(private)
+productivity_fixture_seed :: proc(args: []string) -> int {
+	if len(args) != 3 || !auth.valid_name(args[0]) {return 2}
+	expires, valid := strconv.parse_i64(args[2])
+	if !valid || expires < 0 {return 2}
+	home := os.get_env("HOME", context.temp_allocator)
+	fd, ready := approot.open(home, .App, true)
+	if ready != .Ready || posix.close(posix.FD(fd)) != .OK {return 1}
+	path, joined := strings.concatenate({home, "/.noko/nokoapp/credentials"}, context.temp_allocator)
+	if joined != nil {return 1}
+	store, opened := auth.open(path, true)
+	if opened != .Ok {return 1}
+	defer auth.close(&store)
+	grant := auth.Grant{scopes = args[1], client_id = "fixture-client", expires_at = expires}
+	access, made := secret.make_secret("canary-productivity-access")
+	if !made {return 1}
+	defer secret.destroy(&access)
+	refresh, made_refresh := secret.make_secret("canary-productivity-refresh")
+	if !made_refresh {return 1}
+	defer secret.destroy(&refresh)
+	grant.access, grant.refresh_key = access, refresh
+	_, status := auth.put(&store, google.SERVICE, args[0], grant)
+	return 0 if status == .Ok else 1
+}

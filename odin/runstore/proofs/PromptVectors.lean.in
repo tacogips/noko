@@ -1,0 +1,19 @@
+
+/- Appended to PromptReceipt.lean by the gate. Evaluates the proved chargeOk
+over the grid of odin/runstore/prompt_vectors. Row order is renewal then
+sealed limit. -/
+def chargeBits (used limit ceiling : Nat) : String :=
+  (List.range 81).foldl
+    (fun acc i =>
+      acc ++ (if PromptReceipt.chargeOk used limit ceiling (i / 9) (i % 9) then "1" else "0"))
+    ""
+
+def emitVectors : IO Unit := do
+  for used in [0, 1, 2, 3, 4, 5, 6, 7, 8, 18446744073709551615] do
+    for limit in [1, 2, 3, 4] do
+      for ceiling in [1, 2, 3, 4, 5, 6, 7] do
+        IO.println
+          ("V " ++ toString used ++ " " ++ toString limit ++ " " ++ toString ceiling ++ " " ++
+            chargeBits used limit ceiling)
+
+#eval emitVectors

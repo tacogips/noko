@@ -1,0 +1,7 @@
+  noko.ai.subscription-usage  read subscription usage as JSON
+    syntax:  noko ai subscription-usage --profile-dir ROOT --profile NAME --vendor V --source S --quota-grant-fd N [--protocol-version 1.0] [--executable EXE]
+    example: noko ai subscription-usage --profile-dir "$ROOT" --profile blue --vendor muse-acp --source allowance --quota-grant-fd 3
+    effect:  reads profile and local files and launches one authorized bridge
+    auth:    --quota-grant-fd N (3..2147483647) requires a matching inherited private pipe grant. For isolated service mode see noko serve --help --quota
+    offline: noko ai subscription-usage --help
+    limit:   grant 65536 bytes in 1000 ms, attempt up to 10000 ms subject to earlier deadlines, max age 300000 ms, sample 4096 bytes, value 8192 bytes, output 1000 ms

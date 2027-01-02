@@ -1,1 +1,0 @@
-{"id": "main-worker", "nodeType": "agent", "description": "Synthetic ACP worker", "executionBackend": "kiro-acp-agent", "model": "auto", "promptTemplate": "Return the synthetic result."}

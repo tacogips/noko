@@ -1,1 +1,0 @@
-{"id":"parity-binding","sourceId":"parity-webhook","match":{"eventType":"parity.message"},"workflowName":"synthetic-worker","inputMapping":{"mode":"template","template":{"request":"{{event.input.text}}"}},"execution":{"async":false}}

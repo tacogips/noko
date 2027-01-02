@@ -1,0 +1,12 @@
+CREATE TABLE work_intents (id TEXT PRIMARY KEY, payload_json TEXT NOT NULL);
+CREATE TABLE work_tasks (id TEXT PRIMARY KEY, intent_id TEXT NOT NULL REFERENCES work_intents(id), version INTEGER NOT NULL, fence INTEGER NOT NULL, state TEXT NOT NULL, payload_json TEXT NOT NULL);
+CREATE TABLE work_attempts (session_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL UNIQUE, task_id TEXT NOT NULL REFERENCES work_tasks(id), state TEXT NOT NULL, generation INTEGER NOT NULL, launch_phase TEXT, superseded_by_fence INTEGER, payload_json TEXT NOT NULL);
+CREATE TABLE work_leases (session_id TEXT PRIMARY KEY REFERENCES work_attempts(session_id), fence INTEGER NOT NULL, state TEXT NOT NULL, credential_digest TEXT, expires_at TEXT NOT NULL);
+CREATE TABLE work_pending_reservations (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES work_tasks(id), consumed INTEGER NOT NULL DEFAULT 0, payload_json TEXT NOT NULL);
+CREATE UNIQUE INDEX one_unconsumed_task ON work_pending_reservations(task_id) WHERE consumed = 0;
+CREATE TABLE work_decisions (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES work_tasks(id), session_id TEXT REFERENCES work_attempts(session_id), payload_json TEXT NOT NULL);
+CREATE TABLE work_decision_applications (decision_id TEXT PRIMARY KEY REFERENCES work_decisions(id), payload_json TEXT NOT NULL);
+CREATE TABLE work_evidence (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES work_tasks(id), session_id TEXT REFERENCES work_attempts(session_id), payload_json TEXT NOT NULL);
+CREATE TABLE work_findings (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES work_tasks(id), session_id TEXT, payload_json TEXT NOT NULL);
+CREATE TABLE work_handovers (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES work_tasks(id), session_id TEXT REFERENCES work_attempts(session_id), payload_json TEXT NOT NULL, digest TEXT NOT NULL, status TEXT NOT NULL);
+CREATE TABLE work_cancellations (session_id TEXT PRIMARY KEY, pending INTEGER NOT NULL DEFAULT 0, pending_handover INTEGER NOT NULL DEFAULT 0, cancellation_kind TEXT);

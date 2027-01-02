@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key>
+  <string>NokoAppleNotifier</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.tacogips.noko-apple.notifier</string>
+  <key>CFBundleName</key>
+  <string>NokoAppleNotifier</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSBackgroundOnly</key>
+  <true/>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Read attachments from a selected Notes note when allowed by your Apple effects policy.</string>
+</dict>
+</plist>

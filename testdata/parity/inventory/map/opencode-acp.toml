@@ -1,3 +1,0 @@
-[[mapping]]
-id = "surface:workflow.run"
-scenarios = ["feat-acp-opencode-prompt", "feat-acp-opencode-permission-denied", "feat-acp-opencode-cancel"]

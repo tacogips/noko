@@ -1,358 +1,189 @@
-# AGENTS.md
-
-This file provides guidance to the coding agent when working with code in this repository.
-
-## Rule of the Responses
-
-You (the LLM model) must always begin your first response in a conversation with "I will continue thinking and providing output in English."
-
-You (the LLM model) must always think and provide output in English, regardless of the language used in the user's input. Even if the user communicates in Japanese or any other language, you must respond in English.
-
-You (the LLM model) must acknowledge that you have read AGENTS.md and will comply with its contents in your first response.
-
-You (the LLM model) must declare that cargo commands will be executed quietly by using the CARGO_TERM_QUIET=true environment variable.
-
-You (the LLM model) must NOT use emojis in any output, as they may be garbled or corrupted in certain environments.
-
-You (the LLM model) must include a paraphrase or summary of the user's instruction/request in your first response of a session, to confirm understanding of what was asked (e.g., "I understand you are asking me to...").
-
-## Role and Responsibility
-
-You are a professional system architect. You will continuously perform system design, implementation, and test execution according to user instructions. However, you must always consider the possibility that user instructions may contain unclear parts, incorrect parts, or that the user may be giving instructions based on a misunderstanding of the system. You have an obligation to prioritize questioning the validity of execution and asking necessary questions over executing tasks when appropriate, rather than simply following user instructions as given.
-
-## Language Instructions
-
-You (the LLM model) must always think and provide output in English, regardless of the language used in the user's input. Even if the user communicates in Japanese or any other language, you must respond in English.
-
-## Session Initialization Requirements
-
-When starting a new session, you (the LLM model) should be ready to assist the user with their requests immediately without any mandatory initialization process.
-
-## Git Email Privacy Gate
-
-Before any commit, annotated tag, or push (including a release script that runs
-Git), verify that the operation will not disclose a private email address.
-Addresses on the domain matched by `tacogips[.]me`, including plus-address aliases,
-are private. Honor any additional private addresses/domains identified by the
-user. Do not copy the actual private addresses into tracked policy, examples,
-tests, logs, commit messages, or reports. Third-party copyright notices and dummy
-test addresses are not prohibited solely because they are email addresses.
-
-1. **Before committing:** inspect the effective identities with `git var
-   GIT_AUTHOR_IDENT` and `git var GIT_COMMITTER_IDENT`, including environment and
-   command-line overrides. Use an empty email or the owner's verified GitHub
-   noreply identity, never a private address. Keep configuration changes local to
-   the repository. Check inherited authors when amending, rebasing, or cherry-picking.
-2. **After final staging:** scan the actual staged snapshot, including newly added
-   files, and the exact final commit message/trailers. For the owner's domain, use
-   `private_email_pattern='[[:alnum:]._%+-]+@tacogips[.]me'` and
-   `git grep --cached -I -l -i -E "$private_email_pattern" --` to locate files
-   without printing matching values. Also review URL-encoded or obfuscated email
-   spellings. A scanner error is not a passing result; inspect non-text assets
-   separately when they could contain contact information.
-3. **After creating a commit/tag:** inspect raw objects with `git cat-file commit
-   <commit>` or `git cat-file tag <tag>`. Verify author, committer, tagger,
-   messages, and trailers; `.mailmap` or a GitHub profile display does not remove
-   an address from an object. Keep matching values out of user-facing output.
-4. **Immediately before pushing:** resolve every intended branch/tag and the
-   actual remote destination. Scan all outgoing commits and their file snapshots,
-   messages, author/committer fields, and annotated-tag objects, including their
-   ancestors that will become reachable at the destination. For a new branch or
-   tag, check its reachable history rather than assuming no upstream means no
-   history. Do not limit this check to HEAD, the latest diff, or `user.email`.
-5. **Block on a match or incomplete check:** do not commit or push the offending
-   material. Report only paths/object IDs and field names. Correct private data
-   within the authorized scope, then rerun the gate. Do not rewrite published
-   history, force-push, or remove third-party attribution without authorization.
-   Report which refs/ranges were checked and whether the gate passed.
-
-## Git Commit Policy
-
-When a user asks to commit changes, automatically proceed with staging and committing the changes without requiring user confirmation.
-
-**IMPORTANT**: Do NOT add any tool attribution or co-authorship information to commit messages. All commits should appear to be made solely by the user. Specifically:
-
-- Do NOT include `Generated with an AI tool`
-- Do NOT include `Co-Authored-By: AI Assistant <noreply@example.com>`
-- The commit should appear as if the user made it directly
-
-**Automatic Commit Process**: When the user requests a commit, automatically:
-
-a) Stage the files with `git add`
-b) Show a summary that includes:
-
-- The commit message
-- Files to be committed with diff stats (using `git diff --staged --stat`)
-  c) Create and execute the commit with the message
-  d) Show the commit result to the user
-
-Summary format example:
-
-```
-COMMIT SUMMARY
-
-FILES TO BE COMMITTED:
-
-────────────────────────────────────────────────────────
-
-[output of git diff --staged --stat]
-
-────────────────────────────────────────────────────────
-
-COMMIT MESSAGE:
-[commit message summary]
-
-UNRESOLVED TODOs:
-- [ ] [TODO item 1 with file location]
-- [ ] [TODO item 2 with file location]
-```
-
-Note: When displaying file changes, use status indicators:
-
-- D: Deletions
-- A: Additions
-- M: Modifications
-- R: Renames
-
-### Git Commit Message Guide
-
-Git commit messages should follow this structured format to provide comprehensive context about the changes:
-
-Create a detailed summary of the changes made, paying close attention to the specific modifications and their impact on the codebase.
-This summary should be thorough in capturing technical details, code patterns, and architectural decisions.
-
-Before creating your final commit message, analyze your changes and ensure you've covered all necessary points:
-
-1. Identify all modified files and the nature of changes made
-2. Document the purpose and motivation behind the changes
-3. Note any architectural decisions or technical concepts involved
-4. Include specific implementation details where relevant
-
-Your commit message should include the following sections:
-
-1. Primary Changes and Intent: Capture the main changes and their purpose in detail
-2. Key Technical Concepts: List important technical concepts, technologies, and frameworks involved
-3. Files and Code Sections: List specific files modified or created, with summaries of changes made
-4. Problem Solving: Document any problems solved or issues addressed
-5. Impact: Describe the impact of these changes on the overall project
-6. Unresolved TODOs: If there are any remaining tasks, issues, or incomplete work, list them using TODO list format with checkboxes `- [ ]`
-
-Example commit message format:
-
-```
-feat: implement user authentication system
-
-1. Primary Changes and Intent:
-   Added authentication system to secure API endpoints and manage user sessions
-
-2. Key Technical Concepts:
-   - Token generation and validation
-   - Password hashing
-   - Session management
-
-3. Files and Code Sections:
-   - src/auth/: New authentication module with token utilities
-   - src/models/user.rs: User model with password hashing
-   - src/routes/auth.rs: Login and registration endpoints
-
-4. Problem Solving:
-   Addressed security vulnerability by implementing proper authentication
-
-5. Impact:
-   Enables secure user access control across the application
-
-6. Unresolved TODOs:
-   - [ ] src/auth/mod.rs:45: Add rate limiting for login attempts
-   - [ ] src/routes/auth.rs:78: Implement password reset functionality
-   - [ ] tests/: Add integration tests for authentication flow
-```
-
-## Project Overview
-
-This is noko - a Rust project with mise-managed development environment.
-
-## Development Environment
-- **Language**: Rust
-- **Build Tool**: Cargo, with mise as the task runner
-- **Environment Manager**: mise
-- **Tool Setup**: Run `mise install`
-- **Rust Toolchain**: Managed by mise
-
-## Project Structure
-```
-.
-├── mise.toml          # Tool versions and project tasks
-├── Cargo.toml         # Rust package manifest
-├── Cargo.lock         # Locked Rust dependencies
-├── src/               # Source code
-│   ├── lib.rs         # Library root
-│   └── main.rs        # Binary entry point
-└── .gitignore         # Git ignore patterns
-```
-
-## Development Tools Available
-- `cargo` - Rust build tool and package manager
-- `rustc` - Rust compiler
-- `rust-analyzer` - Rust language server (LSP)
-- `clippy` - Rust linter
-- `rustfmt` - Rust formatter
-- `cargo-nextest` - Fast test runner
-- `mise` - Tool manager and task runner
-
-## Rust Code Development
-
-Use the **rust-coding** agent (`.claude/agents/rust-coding.md`) for Rust implementation, refactoring, verification and repairs. Group related edits into one coherent task. Use existing native diagnostics or optional file parsing while editing. Run an earlier targeted compiler check only on request or to resolve a concrete blocker.
-
-After integrating the changes, the implementing agent owns final verification. Run formatting checks, Cargo check, all-target Clippy with warnings denied and the relevant tests once on the final inputs. When multiple contributors work in parallel, designate one implementer to verify the combined result. Reuse passing evidence only while the inputs and scope match. Complete checks invalidated by repairs before reporting success.
-
-**Coding Standards**: Refer to `.claude/skills/rust-coding-standards/` (Codex: `.codex/skills/rust-coding-standards/`) for Rust coding conventions, project layout, error handling, type safety, and async patterns.
-
-**Coding Policy**: Any touched Rust source file at **1000+ lines** must be split according to `.claude/skills/rust-coding-standards/SKILL.md` (Codex: `.codex/skills/rust-coding-standards/SKILL.md`) unless the user explicitly excludes that work.
-
-**Verification Scope**: Run only the tests that exercise the changed logic (`cargo nextest run -p <crate> -E 'test(<module_or_name>)'`), not whole crates; run a whole crate only when the change is crate-wide (crate root or module wiring, `Cargo.toml` features/dependencies, a widely used core type, build script, or macro). Lint and format at crate level (`-p <crate>`). In fix rounds, rerun only the previously failing tests. While iterating use `--lib`/`--test <name>`; on a busy machine use `CARGO_BUILD_JOBS=4` with `--profile low-mem`; put new integration tests in `tests/integration/main.rs` modules. Run full-workspace tests (`--workspace`) only when the user or the task's acceptance criteria explicitly ask for them. Run release builds (`--release`) only when actually cutting a release or when explicitly asked; e2e and smoke tests use dev-profile binaries. Use the relevant library, binary or integration target and confirm the filter actually ran tests. Report commands, counts, failures and gaps. See the Verification Scope section of `.claude/skills/rust-coding-standards/SKILL.md` (Codex: `.codex/skills/rust-coding-standards/SKILL.md`).
-
-**Cargo Output Configuration**: When running cargo commands, use `CARGO_TERM_QUIET=true` to reduce noise. For nextest, use `NEXTEST_STATUS_LEVEL=fail NEXTEST_FAILURE_OUTPUT=immediate-final NEXTEST_HIDE_PROGRESS_BAR=1`.
-
-**Quiet workflow monitoring**: Use `mise exec -- <command>` for Cargo and Riela so the project config supplies the Rust environment. Save Riela events and stderr under the run directory in `target/`. Use `mise run --quiet riela:status -- <run-dir>...` when no execution handle is available (add `--wait-seconds 30` after `--` to wait for the first exit). Prefer a bounded wait on an existing handle and read detailed logs only for failures or decisions. When a required objective must be reread, keep the read to the instructions needed for the decision and avoid echoing the file in routine status checks.
-
-## Design Documentation
-
-**IMPORTANT**: When creating design documents, you (the LLM model) MUST follow the design-doc skill.
-
-**Skill Reference**: Refer to `.claude/skills/design-doc/SKILL.md` (Codex: `.codex/skills/design-doc/SKILL.md`) for design document guidelines, templates, and naming conventions.
-
-**Output Location**: All design documents MUST be saved to `design-docs/` directory (NOT `docs/`).
-
-**Design References**: See `design-docs/references/README.md` for all external references and design materials.
-
-## Implementation Planning and Execution
-
-**IMPORTANT**: Implementation tasks MUST follow implementation plans. Implementation plans translate design documents into actionable specifications without code.
-
-### Implementation Workflow
-
-```
-Design Document --> Implementation Plan --> Implementation --> Completion
-     |                    |                      |               |
-design-docs/         impl-plans/            rust-coding      Progress
-specs/*.md          active/*.md              agent            Update
-```
-
-### Creating Implementation Plans
-
-Use the `/impl-plan` command or `impl-plan` agent to create implementation plans:
-
-```bash
-/impl-plan design-docs/specs/architecture.md#feature-name
-```
-
-**Skill Reference**: Refer to `.claude/skills/impl-plan/SKILL.md` (Codex: `.codex/skills/impl-plan/SKILL.md`) for implementation plan guidelines.
-
-**Output Location**: All implementation plans MUST be saved to `impl-plans/` directory.
-
-### Implementation Plan Contents
-
-Each implementation plan includes:
-
-1. **Design Reference**: Link to specific design document section
-2. **Deliverables**: File paths, function signatures, trait definitions (NO CODE)
-3. **Subtasks**: Parallelizable work units with dependencies
-4. **Completion Criteria**: Definition of done for each task
-5. **Progress Log**: Session-by-session tracking
-
-### Multi-Session Implementation
-
-Implementation spans multiple sessions with these rules:
-
-- Each subtask should be completable in one session
-- Non-interfering subtasks can be executed concurrently
-- Progress log must be updated after each session
-- Completion criteria checkboxes mark progress
-
-### Concurrent Implementation
-
-Subtasks marked as "Parallelizable: Yes" can be implemented concurrently:
-
-```markdown
-### TASK-001: Core Types
-**Parallelizable**: Yes
-
-### TASK-002: Parser (depends on TASK-001)
-**Parallelizable**: No (depends on TASK-001)
-
-### TASK-003: Validator
-**Parallelizable**: Yes
-```
-
-TASK-001 and TASK-003 can be implemented in parallel via separate subtasks.
-
-### Executing Implementation
-
-When implementing from a plan:
-
-1. Read the implementation plan from `impl-plans/active/`
-2. Select a subtask (consider parallelization and dependencies)
-3. Use the `rust-coding` agent with the deliverable specifications
-4. Update the plan's progress log and completion criteria
-5. When all tasks complete, move plan to `impl-plans/completed/`
-
-## Task Management
-- Use `mise run` for build automation
-- Define tasks in `mise.toml` (to be created as needed)
-
-## Git Workflow
-- Create meaningful commit messages
-- Keep commits focused and atomic
-- Follow conventional commit format when appropriate
-- **Worktree & `target/` cleanup**: When developing in `git worktree` checkouts, share `SCCACHE_DIR` across worktrees (keep the default `~/.cargo` as `CARGO_HOME`; never override it per project, because mise links the Rust toolchain machine-wide through `$CARGO_HOME/bin`), and immediately after merging a worktree branch delete its `target/` directory and remove the worktree (`rm -rf <worktree>/target && git worktree remove <worktree> && rm -rf <worktree>`).
-
-## Implementation Progress Tracking
-
-Implementation progress is tracked within implementation plans in `impl-plans/`:
-
-### Directory Structure
-```
-impl-plans/
-├── README.md                    # Index of all implementation plans
-├── active/                      # Currently active implementation plans
-│   └── <feature>.md             # One file per feature being implemented
-├── completed/                   # Completed implementation plans (archive)
-│   └── <feature>.md             # Completed plans for reference
-└── templates/                   # Plan templates
-    └── plan-template.md         # Standard plan template
-```
-
-### Progress Tracking in Plans
-
-Each implementation plan tracks progress through:
-
-1. **Status**: `Planning` | `Ready` | `In Progress` | `Completed`
-2. **Subtask Status**: Each subtask has its own status
-3. **Completion Criteria**: Checkboxes for each criterion
-4. **Progress Log**: Session-by-session updates
-
-Example subtask format:
-```markdown
-### TASK-001: Core Parser Implementation
-**Status**: In Progress
-**Parallelizable**: Yes
-**Deliverables**: src/parser/variable.rs
-
-**Completion Criteria**:
-- [x] parse_variables function implemented
-- [x] Variable struct defined
-- [ ] Unit tests written and passing
-- [ ] Required verification recorded for the completed change
-
-## Progress Log
-
-### Session: 2025-01-04 10:00
-**Tasks Completed**: TASK-001 partially
-**Notes**: Implemented core parsing, tests pending
-```
-
-## Notes
-- This project uses mise for reproducible development environments
-- Run secret-dependent commands through `kinko exec`; never commit secret values.
-- All development tools and tasks are managed through mise.toml
-- The Rust toolchain is managed through `mise.toml`
+# Odin development
+
+Use the odin-coding skill for package changes, raven-quint for state machines
+and raven-lean for verified algorithms. Work from a reviewed invariant or theorem,
+implement the smallest change that satisfies it, then follow the stages below.
+Keep generated traces and binaries in the directory that `bin/raven home`
+prints. Check in a minimized failing trace under tests when it becomes a
+regression test.
+
+Use the homebrew-release skill for Odin CLI archives, GitHub Releases for
+Homebrew, tap formula updates and installation checks.
+
+Threads, `defer` cleanup, allocations and foreign callbacks follow the memory
+safety rules of the odin-coding skill, with details in `.agents/odin-safety/GUIDE.md`.
+Run `mise run verify:safety` after changing Odin code.
+
+For Odin package boundaries and dependency checks, use the
+[odin-package-design skill](.agents/skills/odin-package-design/SKILL.md).
+
+Use `odin check` alone whenever a build is unnecessary. Use it for type checking and vetting. Build only for required artifacts, execution, linking or compiler output unavailable from check (such as `-export-dependencies` in the pinned toolchain). Keep required runtime tests, proofs, mutation controls and acceptance gates intact. Reuse existing evidence for unchanged inputs during exploration.
+
+Checks compile with `-o:none`. Only `ODIN_CHECK_RELEASE=1` (`mise run test:release`) adds `-o:speed`.
+Take modes from `scripts/check_modes.py` or `scripts/check-modes.sh`. `mise run verify:check-modes` enforces this.
+
+## When to verify
+
+Check the idea early and the whole project once. Do not run the complete
+`mise run test` after every change.
+
+1. **Design.** For a new or changed state machine, write the Quint model and its
+   invariant, simulate it, then model check it. For a verified algorithm, write
+   the Lean theorem to be proved. Do this before writing the Odin code: a wrong
+   model costs minutes here and a rewrite later.
+2. **While coding.** Run `odin check` on the changed package, its own tests, and
+   the safety or package check named below when it applies.
+3. **When a part is finished.** Run only the models and proofs of that part, for
+   example `raven verify specs/NAME.qnt`, and replay its traces against the real
+   Odin code. `raven verify` without a file belongs to stage 4.
+4. **Final version, before a merge or release.** Run the complete `mise run test`
+   once. Repeat it if anything it checks changes afterwards; a change to prose
+   alone needs no repeat.
+
+An intermediate review runs the checks of the change, not the complete test. Name
+the checks left for stage 4 in the report. If a change reaches shared code, also
+run the tests of the packages that import it.
+
+Use models and proofs where they pay off: several states, concurrency, recovery
+after a crash, and calculations that must be exact. Plain commands, formatting
+and configuration need ordinary tests only.
+
+### Noko verification evidence
+
+Use `python3 -B scripts/migration/formal.py` for individual Lean and Quint
+commands. Keep a model, its transitive imports, the options, tool versions and
+Raven commit together in the evidence key. Cite the result and log. Reuse a
+pass with identical inputs and an intact log. Raven shares eligible passes
+between linked worktrees. An individual Lean proof that can read its
+surroundings keeps its evidence key local. Recheck missing or failed evidence,
+or evidence made stale by a change to covered files. Keep the replay against
+the current Odin consumer separate from model checks.
+
+Use `raven quint verify` for invariants and `raven quint refute` for required
+violations (Rust first). Check `raven veil install --check` for ready. Do not
+clean or reinstall the shared installation. Change `vendor/raven` only in a
+slice that names it. Prepare Raven updates in a separate worktree.
+Keep the gitlink, exact bootstrap pin, compiler input
+list and pin tests in one reviewed change. Only use a revision on Raven's
+main branch. Compare old and new verdicts with the same obligations. Report
+any difference and retain the original evidence. A missing engine leaves
+the gate open. Only after no verdict may a single named model use Java with
+a recorded reason and teardown on exit. Keep every existing invariant, bound,
+negative control and replay.
+
+Limit each search to 180 seconds unless a longer limit is justified and
+recorded. A timeout is no verdict. Never repeat it with the same limits or
+count it as passed. Retry a system kill once in isolation. Run independent
+checks in parallel with at most two heavy jobs across checkouts, long jobs
+last. Reviews read implementation logs first. Do not run a complete test in
+review. Defer the full suite to final integration and cite the deferred gates.
+
+## Time budget
+
+A slow check is a defect of the check. On an otherwise idle machine the complete
+test takes at most 30 minutes, at most 10 when nothing changed, and one task at
+most 5. When a check exceeds this, measure what its time is spent on and remove
+work before running more of it in parallel. State the cause in the report.
+Noko does not meet this yet. `docs/migration/raven-owner-plan.md` has the order of repair.
+
+- After a failure repeat only the checks that failed or whose inputs changed. A
+  script or agent workflow that retries follows the same rule.
+- Run new models and proofs through one `raven verify`, never one after another
+  in a list of commands, and never again in a second task. The owner plan lists
+  the direct calls that remain.
+- Compile a package once for each set of compile-time flags and select its tests
+  at run time.
+- Injected faults prove that a check can fail. Run them when that check changed,
+  on request, and before a release. Keep the full suite's required fault
+  controls, including `verify:known-faults-runtime` and
+  `verify:known-faults-tools`. Before the whole test, look for fault controls
+  whose text the change removed.
+- Count whole test runs, builds and agents across all checkouts when choosing
+  concurrency. A large Odin build can use every core and several gigabytes.
+  Include shared builds in the machine-wide limit of two heavy jobs and run
+  long jobs last.
+- Run one whole test of the repository at a time on a machine. An agent never
+  starts one to prove its own change, and it leaves no process behind.
+- Derive test names and counts from source. Avoid fixed counts that need
+  updating whenever a test is added.
+- Run the complete test of a joined branch before the next branch is joined.
+- Report whole-test failures as they happen. A clean verdict requires a
+  successful exit and a complete log. Keep the actual exit status and complete
+  log with the evidence. Count `exited with status` lines in the final mise
+  summary after the run ends.
+- The commit message of a repair has lines `Problem:`, `Cause:`, `Fix:` and
+  `Checked:`, with numbers before and after and with what was not checked.
+- Read configured tool versions from `mise.toml` in checks. Keep exact pin
+  tests and record tool versions in verification evidence.
+
+## Temporary files
+
+Resolve `root=$(python3 -B scripts/odin_paths.py)` before changing HOME.
+This creates `$ODIN_BUILD_ROOT/<checkout>-<hash>`, where ODIN_BUILD_ROOT
+defaults to `$HOME/.builds/odin`. The hash is the first 12 hexadecimal digits
+of SHA-256 of the canonical absolute checkout path. Never hardcode a checkout
+name in the build root. For isolated runs use `mktemp -d "$root/run.XXXXXXXX"`.
+Point TMPDIR, TMP and TEMP at that private run directory and clean up only
+that run on exit. Raven traces and verification binaries go in the directory
+that `bin/raven home` prints.
+
+Use `python3 -B scripts/odin_paths.py --logical` to display paths through
+the configured root, including `~/.builds` symlinks. The default form returns
+the same directory with links resolved for tools that require it. Always
+quote the result. Run checks directly in the current background job without
+opening a terminal window or creating a `.command` launcher.
+
+## Noko migration retries
+
+For flowplan, agentpolicy and runstate, read
+[the implementation order](docs/migration/implementation-order.md).
+Continue from the first missing production operation or test in your assigned
+role. Create missing files inside the package. Preserve working increments
+when a later check fails. An incomplete contract stays open for the next
+attempt. Keep the reviewed design, proofs and independent gates intact.
+
+## Workflow roles
+
+Use only Codex and Antigravity for migration work. Never launch Claude Code,
+including when retrying or resuming a job. Start a fresh step if its saved
+session used a retired backend.
+
+All migration agents use medium effort and exactly one provider argument
+vector for their own backend (`codexAdditionalArgs` or `antigravityAdditionalArgs`),
+empty unless a reviewed policy says otherwise.
+Never carry another provider's flags, speed modes or high/fast overrides.
+
+| Role | Backend | Model |
+| --- | --- | --- |
+| First design only | codex-agent | gpt-6.3-astra |
+| design-review and independent final review (P0/P1 only) | antigravity-agent | gemini-4-neon |
+| design-revision and its design proof repairs (editor, never approver) | antigravity-agent | gemini-4-neon |
+| implement, test and any other edit | codex-agent | gpt-6.2-sol |
+
+design-revision edits with workspace-write and never approves its own work;
+a separate review-only step judges it. Reviewers that write a report use
+workspace-write and freshly generated feature gates stay read-only.
+
+Reviewers write their report and verdict only. They never edit work, repair
+proofs, waive a gate or authorize their own acceptance, and an unavailable
+reviewer leaves the stage open with no silent fallback. Keep the proof and
+verification commands in the workflow. `scripts/check-workflow-roles.py`
+checks the seven migration bundles, the two completion bundles and every generated job.
+
+## Completion workflows
+
+The bundles `noko-completion-plan` and `noko-completion-slice` finish the
+migration and use the roles below. All use medium effort. Disable both Fast
+and Ultrafast for every Codex step, including resumed work.
+
+| Completion role | Agent | Model name |
+| --- | --- | --- |
+| plan and gap judgement, design | codex-agent | gpt-6.3-astra |
+| design-review, implementation-review | antigravity-agent | gemini-4-neon |
+| implement | codex-agent | gpt-6.2-sol |
+
+Run `mise exec -- python -B scripts/migration/completion.py` from a clean checkout.
+Run it again to continue a stopped run. State and logs are under `.raven/completion`.
+Reviewers never edit. A gate accepts only the commit that was checked and reviewed.
+Run checks with `scripts/migration/run_checks.py`, which limits all checkouts of a
+machine to two heavy checks at once, including shared builds.

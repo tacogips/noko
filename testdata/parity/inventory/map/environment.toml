@@ -1,7 +1,0 @@
-[[mapping]]
-id = "surface:environment.reload"
-scenarios = ["feat-surface-environment-reload-8944098b"]
-
-[[mapping]]
-id = "surface:environment.status"
-scenarios = ["feat-surface-environment-status-3892a09b"]

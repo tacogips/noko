@@ -1,6 +1,0 @@
-#!/bin/sh
-printf "argc=%s\n" "$#"
-for arg do printf "arg=%s\n" "$arg"; done
-printf "stdin="
-cat
-printf "\n"

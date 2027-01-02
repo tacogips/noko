@@ -1,0 +1,25 @@
+[INFO ] --- [2026-12-31 11:07:41] Starting test runner with 1 thread.
+[INFO ] --- [2026-12-31 11:07:41] The random seed sent to every test is: 446337342498542. Set with -define:ODIN_TEST_RANDOM_SEED=n.
+[INFO ] --- [2026-12-31 11:07:41] Memory tracking is enabled. Tests will log their memory usage if there's an issue.
+[INFO ] --- [2026-12-31 11:07:41] < Final Mem/ Total Mem> <  Peak Mem> (#Free/Alloc) :: [package.test_name]
+[INFO ] --- [2026-12-31 11:07:41] Test #0 main.inboxproof_replay changed state to Running.
+chat-test
+inboxproof replay reply/named/race_run.itf.json 17
+chat-test
+inboxproof replay reply/named/repair_run.itf.json 17
+chat-test
+inboxproof replay reply/named/cancel_run.itf.json 14
+chat-test
+inboxproof replay reply/named/lost_run.itf.json 16
+chat-test
+inboxproof replay reply/named/prefix_run.itf.json 18
+chat-test
+inboxproof replay reply/named/prune_run.itf.json 11
+chat-test
+[ERROR] --- [2026-12-31 11:07:42] [events_inboxproof_reply_observe_darwin_test.odin:286:inboxproof_reply_compare()] reply/sim/0.itf.json row 20 project field result expected "Uncertain" actual "Torn"
+[ERROR] --- [2026-12-31 11:07:42] [events_inboxproof_darwin_test.odin:372:inboxproof_replay()] inboxproof replay failed at reply/sim/0.itf.json
+[INFO ] --- [2026-12-31 11:07:42] Test #0 main.inboxproof_replay changed state to Failed.
+
+Finished 1 test in 1.308308s. The test failed.
+ - main.inboxproof_replay 	reply/sim/0.itf.json row 20 project field result expected "Uncertain" actual "Torn"
+

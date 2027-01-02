@@ -1,0 +1,1790 @@
+diff --git a/mise.toml b/mise.toml
+index 496e80b..3b01b4f 100644
+--- a/mise.toml
++++ b/mise.toml
+@@ -3046,7 +3046,7 @@ chmod 700 "$NR_FIXTURE"
+ for mode in $check_modes; do
+   flags="-vet -o:$mode -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1"
+   odin test odin/noderun $flags -out:"$d/noderun-$mode" > "$d/noderun-$mode.log" 2>&1 || { cat "$d/noderun-$mode.log"; exit 1; }
+-  python -B tests/command_steps/names.py finished 8 < "$d/noderun-$mode.log"
++  python -B tests/command_steps/names.py finished 9 < "$d/noderun-$mode.log"
+   odin test odin/noderun/host $flags -out:"$d/host-$mode" > "$d/host-$mode.log" 2>&1 || { cat "$d/host-$mode.log"; exit 1; }
+   python -B tests/command_steps/names.py finished 3 < "$d/host-$mode.log"
+   odin test tests/single_node_execution/native $flags -out:"$d/native-$mode" > "$d/native-$mode.log" 2>&1 || { cat "$d/native-$mode.log"; exit 1; }
+diff --git a/odin/appscreens/fence/ask.qnt b/odin/appscreens/fence/ask.qnt
+index 1fddfec..6dccd40 100644
+--- a/odin/appscreens/fence/ask.qnt
++++ b/odin/appscreens/fence/ask.qnt
+@@ -48,7 +48,7 @@ module ask {
+     moves' = 0, posting' = false,
+   }
+ 
+-  action select(i: int): bool = all {
++  action choose(i: int): bool = all {
+     not(posting), moves < 6,
+     selected' = i, moves' = moves + 1, ev' = none, post' = false,
+     a' = a, seen' = seen, list' = list, want' = want, read' = read, flight' = flight,
+@@ -135,7 +135,7 @@ module ask {
+     nondet i = oneOf(Set(0, 1, 2))
+     nondet t = oneOf(flight.map(f => f.ticket).union(Set(0)))
+     any {
+-      select(i), need, posted, hubFull, change, take, answer(t), load,
++      choose(i), need, posted, hubFull, change, take, answer(t), load,
+     }
+   }
+ 
+@@ -148,25 +148,25 @@ module ask {
+   }
+ 
+   run detail_run =
+-    init.then(select(1)).then(need).then(posted).then(answer(1)).then(load).then(take).then(need)
++    init.then(choose(1)).then(need).then(posted).then(answer(1)).then(load).then(take).then(need)
+       .expect(not(post) and posts == 1)
+ 
+   // Accepted, but the detail is not on screen yet: no second request.
+   run answered_waits_run =
+-    init.then(select(1)).then(need).then(posted).then(answer(1)).then(need)
++    init.then(choose(1)).then(need).then(posted).then(answer(1)).then(need)
+       .expect(not(post))
+ 
+   // The list changed while the request was open; the refusal asks again.
+   run stale_run =
+-    init.then(select(1)).then(need).then(posted).then(change).then(answer(1)).then(need)
++    init.then(choose(1)).then(need).then(posted).then(change).then(answer(1)).then(need)
+       .expect(post and ev.key == 21 and refusals == 1)
+ 
+   run back_and_forth_run =
+-    init.then(select(1)).then(need).then(posted).then(select(2)).then(need).expect(not(post))
+-      .then(answer(1)).then(need).then(posted).then(select(1)).then(answer(2)).then(need).then(posted)
++    init.then(choose(1)).then(need).then(posted).then(choose(2)).then(need).expect(not(post))
++      .then(answer(1)).then(need).then(posted).then(choose(1)).then(answer(2)).then(need).then(posted)
+       .expect(posts == 3 and posts <= moves)
+ 
+   run full_hub_run =
+-    init.then(select(1)).then(need).then(hubFull).then(need).expect(post)
++    init.then(choose(1)).then(need).then(hubFull).then(need).expect(post)
+       .then(posted).expect(posts == 1)
+ }
+diff --git a/odin/appshell/decide/confirm.qnt b/odin/appshell/decide/confirm.qnt
+index 52a9339..5c8f780 100644
+--- a/odin/appshell/decide/confirm.qnt
++++ b/odin/appshell/decide/confirm.qnt
+@@ -5,8 +5,8 @@
+ // odin/appshell/decide/replay feeds the event of every step to confirm_step and
+ // compares the whole record and the send decision.
+ module confirm {
+-  type Confirm = { phase: str, run: int, ticket: int }
+-  type Event = { kind: str, run: int, ticket: int, live: bool }
++  type Confirm = { phase: str, runId: int, ticket: int }
++  type Event = { kind: str, runId: int, ticket: int, live: bool }
+ 
+   var c: Confirm            // phase "Idle", "Armed", "Ready" or "Sent"
+   var ev: Event             // the event of the last step
+@@ -20,7 +20,7 @@ module confirm {
+   var nextTicket: int
+   var bad: bool             // a send named a run that was not shown or not live
+ 
+-  pure val idle: Confirm = { phase: "Idle", run: 0, ticket: 0 }
++  pure val idle: Confirm = { phase: "Idle", runId: 0, ticket: 0 }
+ 
+   pure def armed(x: Confirm): bool = x.phase == "Armed" or x.phase == "Ready"
+ 
+@@ -28,14 +28,14 @@ module confirm {
+   pure def transition(x: Confirm, e: Event): { c: Confirm, send: bool } = {
+     val same = { c: x, send: false }
+     if (e.kind == "arm") {
+-      if (e.live and e.run != 0 and x.phase != "Sent")
+-        { c: { phase: "Armed", run: e.run, ticket: 0 }, send: false }
++      if (e.live and e.runId != 0 and x.phase != "Sent")
++        { c: { phase: "Armed", runId: e.runId, ticket: 0 }, send: false }
+       else same
+     } else if (e.kind == "shown") {
+-      if (x.phase == "Armed" and e.run == x.run) { c: { ...x, phase: "Ready" }, send: false } else same
++      if (x.phase == "Armed" and e.runId == x.runId) { c: { ...x, phase: "Ready" }, send: false } else same
+     } else if (e.kind == "confirm") {
+       if (x.phase == "Ready") {
+-        if (e.live) { c: { phase: "Sent", run: x.run, ticket: 0 }, send: true }
++        if (e.live) { c: { phase: "Sent", runId: x.runId, ticket: 0 }, send: true }
+         else { c: idle, send: false }
+       } else same
+     } else if (e.kind == "back") {
+@@ -52,7 +52,7 @@ module confirm {
+   }
+ 
+   action init = all {
+-    c' = idle, ev' = { kind: "init", run: 0, ticket: 0, live: false }, sent' = false,
++    c' = idle, ev' = { kind: "init", runId: 0, ticket: 0, live: false }, sent' = false,
+     live' = Set(1, 2), shown' = 0, confirms' = 0, sends' = 0,
+     outstanding' = Set(), answered' = Set(), nextTicket' = 1, bad' = false,
+   }
+@@ -60,14 +60,14 @@ module confirm {
+   // One event with the set of live runs after it.
+   action emit(e: Event, after: Set[int]): bool = {
+     val r = transition(c, e)
+-    val rearmed = e.kind == "arm" and e.live and e.run != 0 and c.phase != "Sent"
+-    val drawn = e.kind == "shown" and e.run == c.run and armed(c)
++    val rearmed = e.kind == "arm" and e.live and e.runId != 0 and c.phase != "Sent"
++    val drawn = e.kind == "shown" and e.runId == c.runId and armed(c)
+     all {
+       c' = r.c, ev' = e, sent' = r.send, live' = after,
+-      shown' = if (rearmed) 0 else if (drawn) e.run else shown,
++      shown' = if (rearmed) 0 else if (drawn) e.runId else shown,
+       confirms' = if (e.kind == "confirm") confirms + 1 else confirms,
+       sends' = if (r.send) sends + 1 else sends,
+-      bad' = bad or (r.send and (r.c.run != shown or not(live.contains(r.c.run)))),
++      bad' = (bad or (r.send and (r.c.runId != shown or not(live.contains(r.c.runId))))),
+       outstanding' = if (e.kind == "posted") outstanding.union(Set(e.ticket))
+                      else if (e.kind == "outcome") outstanding.exclude(Set(e.ticket))
+                      else outstanding,
+@@ -77,33 +77,33 @@ module confirm {
+     }
+   }
+ 
+-  action arm(r: int): bool = emit({ kind: "arm", run: r, ticket: 0, live: live.contains(r) }, live)
++  action arm(r: int): bool = emit({ kind: "arm", runId: r, ticket: 0, live: live.contains(r) }, live)
+   // A frame was drawn that contains the prompt of the current run.
+   action draw: bool = all {
+     armed(c),
+-    emit({ kind: "shown", run: c.run, ticket: 0, live: false }, live),
++    emit({ kind: "shown", runId: c.runId, ticket: 0, live: false }, live),
+   }
+-  action staleShown(r: int): bool = emit({ kind: "shown", run: r, ticket: 0, live: false }, live)
+-  action confirm: bool = emit({ kind: "confirm", run: 0, ticket: 0, live: live.contains(c.run) }, live)
+-  action back: bool = emit({ kind: "back", run: 0, ticket: 0, live: false }, live)
++  action staleShown(r: int): bool = emit({ kind: "shown", runId: r, ticket: 0, live: false }, live)
++  action confirm: bool = emit({ kind: "confirm", runId: 0, ticket: 0, live: live.contains(c.runId) }, live)
++  action back: bool = emit({ kind: "back", runId: 0, ticket: 0, live: false }, live)
+   action end(r: int): bool = {
+     val after = live.exclude(Set(r))
+-    emit({ kind: "data", run: 0, ticket: 0, live: after.contains(c.run) }, after)
++    emit({ kind: "data", runId: 0, ticket: 0, live: after.contains(c.runId) }, after)
+   }
+   action revive: bool = {
+     val after = live.union(Set(2))
+-    emit({ kind: "data", run: 0, ticket: 0, live: after.contains(c.run) }, after)
++    emit({ kind: "data", runId: 0, ticket: 0, live: after.contains(c.runId) }, after)
+   }
+   // The app posts right after a send, so both answers need a Sent without ticket.
+   action posted: bool = all {
+     c.phase == "Sent", c.ticket == 0,
+-    emit({ kind: "posted", run: 0, ticket: nextTicket, live: false }, live),
++    emit({ kind: "posted", runId: 0, ticket: nextTicket, live: false }, live),
+   }
+   action refused: bool = all {
+     c.phase == "Sent", c.ticket == 0,
+-    emit({ kind: "refused", run: 0, ticket: 0, live: false }, live),
++    emit({ kind: "refused", runId: 0, ticket: 0, live: false }, live),
+   }
+-  action outcome(t: int): bool = emit({ kind: "outcome", run: 0, ticket: t, live: false }, live)
++  action outcome(t: int): bool = emit({ kind: "outcome", runId: 0, ticket: t, live: false }, live)
+ 
+   action step = {
+     nondet r = oneOf(Set(1, 2))
+@@ -141,5 +141,5 @@ module confirm {
+ 
+   run rearm_run =
+     init.then(arm(1)).then(draw).then(arm(2)).then(confirm).expect(sends == 0)
+-      .then(draw).then(confirm).expect(sends == 1 and c.run == 2)
++      .then(draw).then(confirm).expect(sends == 1 and c.runId == 2)
+ }
+diff --git a/odin/appshell/decide/proofs/Rows.lean b/odin/appshell/decide/proofs/Rows.lean
+index 7a35d6f..6ff63ce 100644
+--- a/odin/appshell/decide/proofs/Rows.lean
++++ b/odin/appshell/decide/proofs/Rows.lean
+@@ -42,6 +42,9 @@ theorem few_rows (o view row count : Nat) (h : 0 < row) :
+   have hm : min count ((o + view + row - 1) / row) ≤ (o + view + row - 1) / row :=
+     Nat.min_le_right _ _
+   unfold stop first
++  generalize o / row = a at *
++  generalize view / row = b at *
++  generalize (o + view + row - 1) / row = c at *
+   omega
+ 
+ /-- A clamped offset keeps the view inside the content, or the content inside the view. -/
+diff --git a/odin/appshell/decide/replay/main.odin b/odin/appshell/decide/replay/main.odin
+index a312f35..92bf41a 100644
+--- a/odin/appshell/decide/replay/main.odin
++++ b/odin/appshell/decide/replay/main.odin
+@@ -81,7 +81,7 @@ compare :: proc(path: string, n: int, c: decide.Confirm, send: bool, state: json
+ 	want, ok := state["c"].(json.Object)
+ 	if !ok {fail(where_, "no record")}
+ 	if phase_name(c.phase) != text_of(where_, want["phase"]) {mismatch(path, n, "phase")}
+-	if c.run != integer(where_, want["run"]) {mismatch(path, n, "run")}
++	if c.run != integer(where_, want["runId"]) {mismatch(path, n, "runId")}
+ 	if c.ticket != integer(where_, want["ticket"]) {mismatch(path, n, "ticket")}
+ 	if send != boolean(where_, state["sent"]) {mismatch(path, n, "sent")}
+ }
+@@ -105,7 +105,7 @@ main :: proc() {
+ 				event, _ := state["ev"].(json.Object)
+ 				e := decide.Confirm_Event {
+ 					kind   = kind_of(where_, text_of(where_, event["kind"])),
+-					run    = integer(where_, event["run"]),
++					run    = integer(where_, event["runId"]),
+ 					ticket = integer(where_, event["ticket"]),
+ 					live   = boolean(where_, event["live"]),
+ 				}
+diff --git a/odin/connectors/gmailwrite/proofs/Upload.lean b/odin/connectors/gmailwrite/proofs/Upload.lean
+index 149a4e5..3a66714 100644
+--- a/odin/connectors/gmailwrite/proofs/Upload.lean
++++ b/odin/connectors/gmailwrite/proofs/Upload.lean
+@@ -155,13 +155,13 @@ theorem run_refused_certain (es : List Event) :
+         · rfl
+         · rw [unsure_latched s e hb] at hn
+           exact Bool.noConfusion hn
+-      · rw [if_pos hc]
++      · rw [ite_eq_left hc]
+         simp only [List.mem_cons, not_or]
+         exact ⟨not_lost hn, hm⟩
+     · rename_i hc
+       obtain ⟨hs, hn⟩ := refused_is_certain s e h
+       refine ⟨hs, ?_⟩
+-      rw [if_neg hc]
++      rw [ite_eq_right hc]
+       simp only [List.mem_singleton]
+       exact not_lost hn
+ 
+diff --git a/odin/connectors/gmailwrite/receipt_darwin_test.odin b/odin/connectors/gmailwrite/receipt_darwin_test.odin
+index 1a26450..9687dfe 100644
+--- a/odin/connectors/gmailwrite/receipt_darwin_test.odin
++++ b/odin/connectors/gmailwrite/receipt_darwin_test.odin
+@@ -309,7 +309,8 @@ check_refused_forwards :: proc(t: ^testing.T) {
+ 		scan := Flat_Refusal{backing = context.allocator, size = row.refuse}
+ 		r: Result
+ 		{
+-			if row.refuse > 0 {context.allocator = {flat_refusal, &scan}}
++			// A context set inside an if block ends with that block.
++			context.allocator = row.refuse > 0 ? mem.Allocator{flat_refusal, &scan} : context.allocator
+ 			r = project_original(&env, &p, transmute([]u8)body, {kept, &keep})
+ 		}
+ 		testing.expectf(t, r.st == row.want, "%s: %v", row.name, r.st)
+diff --git a/odin/connectors/googledocs/proofs/Upload.lean b/odin/connectors/googledocs/proofs/Upload.lean
+index 5987fc3..a511d41 100644
+--- a/odin/connectors/googledocs/proofs/Upload.lean
++++ b/odin/connectors/googledocs/proofs/Upload.lean
+@@ -40,27 +40,27 @@ theorem done_is_whole (u : Upload) (endAt : Nat) (complete : Bool) (acked : Nat)
+     (next u endAt complete acked).2 = Step.done ↔ complete = true ∧ endAt = u.total := by
+   unfold next
+   by_cases hc : complete = true
+-  · rw [if_pos hc]
++  · rw [ite_eq_left hc]
+     by_cases he : endAt = u.total
+-    · rw [if_pos he]
++    · rw [ite_eq_left he]
+       exact ⟨fun _ => ⟨hc, he⟩, fun _ => rfl⟩
+-    · rw [if_neg he]
+-      exact ⟨fun h => by cases h, fun h => absurd h.2 he⟩
+-  · rw [if_neg hc]
++    · rw [ite_eq_right he]
++      exact ⟨fun h => (by cases h), fun h => absurd h.2 he⟩
++  · rw [ite_eq_right hc]
+     have no : ¬ (complete = true ∧ endAt = u.total) := fun h => hc h.1
+     by_cases h1 : acked < u.offset ∨ endAt < acked
+-    · rw [if_pos h1]
+-      exact ⟨fun h => by cases h, fun h => absurd h no⟩
+-    · rw [if_neg h1]
++    · rw [ite_eq_left h1]
++      exact ⟨fun h => (by cases h), fun h => absurd h no⟩
++    · rw [ite_eq_right h1]
+       by_cases h2 : acked = u.total
+-      · rw [if_pos h2]
+-        exact ⟨fun h => by cases h, fun h => absurd h no⟩
+-      · rw [if_neg h2]
++      · rw [ite_eq_left h2]
++        exact ⟨fun h => (by cases h), fun h => absurd h no⟩
++      · rw [ite_eq_right h2]
+         by_cases h3 : maxStalls < (advance u acked).stalls ∨ maxParts ≤ (advance u acked).parts
+-        · rw [if_pos h3]
+-          exact ⟨fun h => by cases h, fun h => absurd h no⟩
+-        · rw [if_neg h3]
+-          exact ⟨fun h => by cases h, fun h => absurd h no⟩
++        · rw [ite_eq_left h3]
++          exact ⟨fun h => (by cases h), fun h => absurd h no⟩
++        · rw [ite_eq_right h3]
++          exact ⟨fun h => (by cases h), fun h => absurd h no⟩
+ 
+ /-- What is known when the upload continues. -/
+ theorem again_shape (u : Upload) (endAt : Nat) (complete : Bool) (acked : Nat)
+@@ -69,25 +69,25 @@ theorem again_shape (u : Upload) (endAt : Nat) (complete : Bool) (acked : Nat)
+       (advance u acked).stalls ≤ maxStalls ∧ (advance u acked).parts < maxParts := by
+   unfold next at h ⊢
+   by_cases hc : complete = true
+-  · rw [if_pos hc] at h
++  · rw [ite_eq_left hc] at h
+     by_cases he : endAt = u.total
+-    · rw [if_pos he] at h
++    · rw [ite_eq_left he] at h
+       cases h
+-    · rw [if_neg he] at h
++    · rw [ite_eq_right he] at h
+       cases h
+-  · rw [if_neg hc] at h ⊢
++  · rw [ite_eq_right hc] at h ⊢
+     by_cases h1 : acked < u.offset ∨ endAt < acked
+-    · rw [if_pos h1] at h
++    · rw [ite_eq_left h1] at h
+       cases h
+-    · rw [if_neg h1] at h ⊢
++    · rw [ite_eq_right h1] at h ⊢
+       by_cases h2 : acked = u.total
+-      · rw [if_pos h2] at h
++      · rw [ite_eq_left h2] at h
+         cases h
+-      · rw [if_neg h2] at h ⊢
++      · rw [ite_eq_right h2] at h ⊢
+         by_cases h3 : maxStalls < (advance u acked).stalls ∨ maxParts ≤ (advance u acked).parts
+-        · rw [if_pos h3] at h
++        · rw [ite_eq_left h3] at h
+           cases h
+-        · rw [if_neg h3]
++        · rw [ite_eq_right h3]
+           have ⟨low, high⟩ := not_or.mp h1
+           have ⟨stalls, parts⟩ := not_or.mp h3
+           exact ⟨by omega, by omega, h2, rfl, by omega, by omega⟩
+@@ -130,7 +130,7 @@ theorem follow_counts (steps : List (Nat × Bool × Nat)) :
+     obtain ⟨endAt, complete, acked⟩ := s
+     unfold follow at h
+     by_cases hs : (next u endAt complete acked).2 = Step.again
+-    · rw [if_pos hs] at h
++    · rw [ite_eq_left hs] at h
+       have count := again_counts u endAt complete acked hs
+       have tail := ih (next u endAt complete acked).1 v h
+       constructor
+@@ -144,7 +144,7 @@ theorem follow_counts (steps : List (Nat × Bool × Nat)) :
+           rw [List.length_nil] at one
+           omega
+         · exact tail.2 hr
+-    · rw [if_neg hs] at h
++    · rw [ite_eq_right hs] at h
+       cases h
+ 
+ /-- With the part that ends the upload, at most 256 parts are sent. -/
+diff --git a/odin/connectors/host/cli.odin b/odin/connectors/host/cli.odin
+index a1a1187..79bf9a2 100644
+--- a/odin/connectors/host/cli.odin
++++ b/odin/connectors/host/cli.odin
+@@ -327,12 +327,12 @@ reason_text :: proc(r: Reason) -> string {
+ reason_exit :: proc(r: Reason) -> int {
+ 	switch r {
+ 	case .None: return 0
+-	case .Invalid_Request, .Denied: return 2
++	case .Invalid_Request, .Denied, .Unsupported: return 2
+ 	case .Stale, .Exists: return 3
+ 	case .Unknown_Write: return 4
+ 	case .Cancelled: return 130
+ 	case .Expired, .Busy, .Corrupt, .Limit, .Allocation, .Handler, .IO, .Wrong_Owner, .Wrong_Store, .Substituted,
+-	     .Target_Changed, .Not_Active, .Bad_State, .Downgrade, .Exhausted, .Clock, .Unsafe, .Unsupported, .Missing, .Unverified:
++	     .Target_Changed, .Not_Active, .Bad_State, .Downgrade, .Exhausted, .Clock, .Unsafe, .Missing, .Unverified:
+ 		return 1
+ 	}
+ 	return 1
+diff --git a/odin/connectors/host/model.qnt b/odin/connectors/host/model.qnt
+index cabb9f9..956fcab 100644
+--- a/odin/connectors/host/model.qnt
++++ b/odin/connectors/host/model.qnt
+@@ -189,6 +189,15 @@ module model {
+     atMostOnce and callsOnlyInvoke and noDispatchOnRefusal and confirmedMatches and receiptsAreConfirmations and
+     unknownNeverConfirms and unknownFreezes and unknownKeepsPending
+ 
++  // The choices of `step` that no guard refuses at the current generation. Most
++  // samples of `step` never pass the ten guards of an invocation, so the search
++  // for a confirmed or dispatched one follows this part of it.
++  action admitted: bool = {
++    nondet kind = Set("install", "activate", "invoke").oneOf()
++    nondet now = Set(100, 150, 199).oneOf()
++    act({ ...base, kind: kind, gen: st.cur.gen, now: now, done: now })
++  }
++
+   // Deliberately false: Quint must find real counterexamples to these.
+   val neverConfirmed = st.receipts == 0
+   val neverUnknown = st.mode == "Ready"
+diff --git a/odin/connectors/host/replay/main.odin b/odin/connectors/host/replay/main.odin
+index 3348b6a..c3208d4 100644
+--- a/odin/connectors/host/replay/main.odin
++++ b/odin/connectors/host/replay/main.odin
+@@ -9,6 +9,7 @@ package main
+ import "core:fmt"
+ import "core:mem"
+ import "core:os"
++import "core:reflect"
+ import q "../../../../vendor/raven/quint-odin"
+ import host ".."
+ 
+@@ -270,7 +271,7 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
+ 		if !ok {return false}
+ 		cell, why, confirmed := host.change_step(n.cell, req, publish_of(a.publish))
+ 		n.cell = cell
+-		n.reason = fmt.aprint(why)
++		n.reason = reflect.enum_string(why)
+ 		n.calls, n.confirmed = 0, confirmed
+ 		s.eff = "Refused"
+ 		if confirmed {
+@@ -284,7 +285,7 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
+ 			cancel_at = 1 if a.cancel == "before" else 0,
+ 		}
+ 		why := host.decide_resolve(n.cell.slot, CEIL, request_of(n.cell.slot, a), n.cell.mode, counting_hooks(&c))
+-		n.reason = fmt.aprint(why)
++		n.reason = reflect.enum_string(why)
+ 		n.calls, n.confirmed = 0, false
+ 		s.eff = "Resolved" if why == .None else "Refused"
+ 		if c.dispatched != 0 {return false}
+@@ -303,7 +304,7 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
+ 		case "alloc": c.status = .Allocation
+ 		}
+ 		out := host.decide_invoke(n.cell.slot, CEIL, request_of(n.cell.slot, a), n.cell.mode, counting_hooks(&c))
+-		n.reason = fmt.aprint(out.reason)
++		n.reason = reflect.enum_string(out.reason)
+ 		n.calls, n.confirmed = u64(out.calls), out.confirmed
+ 		// The call count the decision reports must equal the handler calls actually made.
+ 		if u64(out.calls) != c.dispatched {return false}
+@@ -319,7 +320,7 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
+ 		}
+ 		cell, why := host.reopen(n.cell, o)
+ 		n.cell = cell
+-		n.reason = fmt.aprint(why)
++		n.reason = reflect.enum_string(why)
+ 		n.calls, n.confirmed = 0, false
+ 		s.eff = "Reopened" if why == .None else "Refused"
+ 	case:
+@@ -330,7 +331,7 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
+ 
+ view_of :: proc(s: host.Slot) -> Slot_View {
+ 	return Slot_View {
+-		state = fmt.aprint(s.state, allocator = context.temp_allocator),
++		state = reflect.enum_string(s.state),
+ 		gen = s.generation,
+ 		release = u64(s.release),
+ 		floor = u64(s.floor),
+diff --git a/odin/connectors/notion/proofs/Publish.lean b/odin/connectors/notion/proofs/Publish.lean
+index 90adaaf..ad86149 100644
+--- a/odin/connectors/notion/proofs/Publish.lean
++++ b/odin/connectors/notion/proofs/Publish.lean
+@@ -181,7 +181,9 @@ theorem guard_rest (room : Nat) (parts : List Nat) :
+   | nil => intro used h; simp [guardGo, tailLen, h]
+   | cons p rest ih =>
+     intro used _
+-    simp only [guardGo, tailLen]
++    have whole : tailLen (p :: rest) = 1 + p + tailLen rest := rfl
++    rw [whole]
++    simp only [guardGo]
+     split
+     · rename_i hf
+       rw [guardFits_iff] at hf
+@@ -190,22 +192,25 @@ theorem guard_rest (room : Nat) (parts : List Nat) :
+       rw [e]
+     · rename_i hf
+       rw [guardFits_iff] at hf
+-      rw [if_neg (by omega)]
++      rw [ite_eq_right (by omega)]
+ 
+ /-- With `fixed` bytes around the list, the guard admits the parts exactly when
+ the serialized block is within `room`, and then holds its length. -/
+ theorem guard_agrees (room fixed p : Nat) (rest : List Nat) :
+     guardGo room fixed 0 (p :: rest) =
+       if fixed + joinedLen (p :: rest) ≤ room then some (fixed + joinedLen (p :: rest)) else none := by
+-  simp only [guardGo, joinedLen]
++  have whole : joinedLen (p :: rest) = p + tailLen rest := rfl
++  rw [whole]
++  simp only [guardGo]
+   split
+   · rename_i hf
+     rw [guardFits_iff] at hf
+     rw [guard_rest room rest (fixed + 0 + p) hf]
+-    simp [Nat.add_assoc]
++    have e : fixed + 0 + p + tailLen rest = fixed + (p + tailLen rest) := by omega
++    rw [e]
+   · rename_i hf
+     rw [guardFits_iff] at hf
+-    rw [if_neg (by omega)]
++    rw [ite_eq_right (by omega)]
+ 
+ /-- A list sent in two pieces, the first with its parent, keeps its order. -/
+ theorem cut_keeps_order {α : Type} (k : Nat) (l : List α) : l.take k ++ l.drop k = l :=
+diff --git a/odin/eventsserve/proofs/EventsAgents.lean b/odin/eventsserve/proofs/EventsAgents.lean
+index b89f287..dd03bca 100644
+--- a/odin/eventsserve/proofs/EventsAgents.lean
++++ b/odin/eventsserve/proofs/EventsAgents.lean
+@@ -65,8 +65,10 @@ theorem launch_within_limit (f : Facts) (h : verdict f = .launch) :
+   repeat' split at h
+   all_goals first
+     | contradiction
+-    | (simp_all [ranked, withinLimit, Access.rank]; done)
+-    | (simp_all [ranked, withinLimit, Access.rank]; omega)
++    | (simp only [ranked, withinLimit, Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not,
++        not_or, Nat.not_le, Nat.not_lt] at *
++       have low : Access.readOnly.rank = 2 := rfl
++       omega)
+ 
+ theorem no_agents_in_process (f : Facts) : verdict f = .inProcess ↔ f.agents = false := by
+   constructor
+diff --git a/odin/eventstore/bound_darwin.odin b/odin/eventstore/bound_darwin.odin
+index fd8a858..d67b1d1 100644
+--- a/odin/eventstore/bound_darwin.odin
++++ b/odin/eventstore/bound_darwin.odin
+@@ -779,6 +779,11 @@ deliver_bound :: proc(root: string, req: Bound_Request, allocator := context.all
+ 		return {}, .Corrupt
+ 	}
+ 	authorized, why := check_authority(&row, req.auth)
++	if authorized {
++		if e := retire_journal(&h); e != .None {
++			return {}, e
++		}
++	}
+ 	repeat := row.phase == .Confirmed || (row.phase == .Issued && row.published)
+ 	if gerr := gate_error(&row, req.sink, req.revision, authorized, why, repeat); gerr != .None {
+ 		if !authorized {
+@@ -1091,6 +1096,11 @@ ack_bound :: proc(root: string, req: Bound_Request, allocator := context.allocat
+ 		return {}, .Corrupt
+ 	}
+ 	authorized, why := check_authority(&row, req.auth)
++	if authorized {
++		if e := retire_journal(&h); e != .None {
++			return {}, e
++		}
++	}
+ 	if gerr := gate_error(&row, req.sink, req.revision, authorized, why, row.phase == .Confirmed); gerr != .None {
+ 		if !authorized {
+ 			return {}, gerr
+diff --git a/odin/eventstore/store_bound_darwin_test.odin b/odin/eventstore/store_bound_darwin_test.odin
+index aadb25e..6870f25 100644
+--- a/odin/eventstore/store_bound_darwin_test.odin
++++ b/odin/eventstore/store_bound_darwin_test.odin
+@@ -1272,6 +1272,33 @@ bound_a_hot_journal_is_never_repaired_by_a_reader :: proc(t: ^testing.T) {
+ 	testing.expect_value(t, b_replay(sc.root, FEED, "e1").err, Error.None)
+ }
+ 
++// A process lost inside its transaction leaves a journal whose header was never
++// synced. Its first bytes are still zero, so SQLite does not roll it back.
++@(test)
++bound_a_writer_retires_an_unsynced_journal_without_a_change_of_its_own :: proc(t: ^testing.T) {
++	sc := b_scene(t, .Issued)
++	journal := "events.db-journal"
++	unsynced: [512]u8
++	testing.expect(t, b_put(sc.root, "", journal, unsynced[:]))
++	before := b_db(sc.root)
++	testing.expect_value(t, b_replay(sc.root, FEED, "e1").err, Error.Unsafe_Store)
++	testing.expect_value(t, b_reconcile(sc.root, sc.tg, sc.revision, .Retry).err, Error.Unsafe_Store)
++	stranger := sc.tg
++	stranger.token = strings.repeat("f", TOKEN_LEN, context.temp_allocator)
++	testing.expect_value(t, b_deliver(sc.root, stranger, sc.revision).err, Error.Wrong_Token)
++	kept, found := b_read(sc.root, "", journal)
++	testing.expect(t, found && kept == string(unsynced[:]))
++	testing.expect_value(t, b_db(sc.root), before)
++	// The deliver is refused and writes nothing, but it is a locked writer.
++	testing.expect_value(t, b_deliver(sc.root, sc.tg, sc.revision).err, Error.Uncertain)
++	_, left := b_read(sc.root, "", journal)
++	testing.expect(t, !left)
++	testing.expect_value(t, b_db(sc.root), before)
++	granted := b_reconcile(sc.root, sc.tg, sc.revision, .Retry)
++	b_want(t, granted, .None, .Pending)
++	testing.expect_value(t, granted.result_revision, sc.revision + 1)
++}
++
+ @(test)
+ bound_revision_generation_and_row_limits_refuse_before_wrapping :: proc(t: ^testing.T) {
+ 	// Issue needs room for three increments.
+diff --git a/odin/eventstore/store_darwin.odin b/odin/eventstore/store_darwin.odin
+index 9273de5..fa85fab 100644
+--- a/odin/eventstore/store_darwin.odin
++++ b/odin/eventstore/store_darwin.odin
+@@ -347,6 +347,28 @@ open_handle_inner :: proc(h: ^Handle, instance: string) -> Error {
+ 	return .None
+ }
+ 
++// SQLite rolls a synced journal back while a writer opens the store. It does not
++// treat a journal that was never synced as hot and keeps the file, so every reader
++// would go on refusing the store. One schema change that is rolled back makes
++// SQLite delete the file. The database keeps its content. Only a writer whose
++// caller holds the event's authority may call this: a refused caller writes nothing.
++@(private)
++retire_journal :: proc(h: ^Handle) -> Error {
++	left, listed := leaf_exists(h.root_fd, "events.db-journal")
++	if !listed {
++		return .Storage
++	}
++	if !left {
++		return .None
++	}
++	if e := begin(h); e != .None {
++		return e
++	}
++	changed := sql_execute(h.db, "CREATE TABLE retired_journal(x INTEGER)")
++	rollback(h)
++	return changed
++}
++
+ // Creates a private directory leaf and forces its mode against the umask.
+ @(private)
+ open_private_dir_fix :: proc(parent: i32, name: string) -> (fd: i32, err: Error) {
+@@ -967,6 +989,11 @@ deliver :: proc(root: string, req: Authority_Request, allocator := context.alloc
+ 		return {}, .Corrupt
+ 	}
+ 	authorized, why := check_authority(&row, req)
++	if authorized {
++		if e := retire_journal(&h); e != .None {
++			return {}, e
++		}
++	}
+ 	verdict := policy.deliver_decide(
+ 		policy.Deliver_Facts{phase = row.phase, published = row.published, authorized = authorized, cancelled = cancel_requested()},
+ 	)
+@@ -1102,6 +1129,11 @@ ack :: proc(root: string, req: Authority_Request, allocator := context.allocator
+ 		return {}, .Corrupt
+ 	}
+ 	authorized, why := check_authority(&row, req)
++	if authorized {
++		if e := retire_journal(&h); e != .None {
++			return {}, e
++		}
++	}
+ 	cursor, cerr := source_cursor(&h, req.source)
+ 	if cerr != .None {
+ 		return {}, cerr
+diff --git a/odin/flowrun/proofs/DynamicWave.lean b/odin/flowrun/proofs/DynamicWave.lean
+index 999f2a4..7f9c4a4 100644
+--- a/odin/flowrun/proofs/DynamicWave.lean
++++ b/odin/flowrun/proofs/DynamicWave.lean
+@@ -31,8 +31,9 @@ inductive Step : W → W → Prop
+ 
+ theorem opened (n c used limit : Nat) (h : Room ⟨n, c, 0, 0, 0, used, limit⟩) :
+     Inv ⟨n, c, 0, 0, 0, used, limit⟩ := by
+-  simp only [Room, Inv] at *
+-  omega
++  obtain ⟨h1, h2⟩ := h
++  dsimp only at h1 h2
++  refine ⟨?_, ?_, ?_, ?_⟩ <;> dsimp only <;> omega
+ 
+ theorem kept {a b : W} (h : Inv a) (s : Step a b) : Inv b := by
+   cases s <;> simp only [Inv] at * <;> omega
+diff --git a/odin/gitstep/git_step.qnt b/odin/gitstep/git_step.qnt
+index 282591c..985455d 100644
+--- a/odin/gitstep/git_step.qnt
++++ b/odin/gitstep/git_step.qnt
+@@ -163,8 +163,8 @@ module git_step {
+ 
+   action user_commits = all {
+     s.tip != 3, s.tip != 4,
+-    val next = if (s.tip == 0) 4 else 3
+-    emit({...s, tip:next, inBranch:s.inBranch.union(Set(next))}, silent)
++    val made = if (s.tip == 0) 4 else 3
++    emit({...s, tip:made, inBranch:s.inBranch.union(Set(made))}, silent)
+   }
+   action user_switches = all {
+     not(s.switched), s.phase != "end",
+@@ -196,7 +196,7 @@ module git_step {
+       emit({...s, remote:1, lateSend:false}, silent)
+     }
+   // A step that ended Lost is repeated by a later resume.
+-  action resume_run = all {
++  action resume = all {
+     s.phase == "end", s.result == "lost", not(s.stopped),
+     if (s.commitOk) all {
+       s.pushAttempt < 3,
+@@ -278,7 +278,7 @@ module git_step {
+ 
+   action step = any {
+     scan, prepare, update_ok, update_fail, entry_without_ref, observe, sync, user_commits, user_switches,
+-    kill, late_lands, resume_run, cancel, next_step, read_remote, send_ok, send_lost, send_refused,
++    kill, late_lands, resume, cancel, next_step, read_remote, send_ok, send_lost, send_refused,
+     remote_moves, read_again, idle
+   }
+ 
+@@ -327,8 +327,8 @@ module git_step {
+     .then(all { assert(s.result == "ok" and s.remote == 1 and safe), done })
+   run push_needs_permission_run = init_with(true, false, 0).then(scan_with(true)).then(prepare).then(update_ok)
+     .then(observe_with(true)).then(sync).then(next_step).then(read_remote_with(true))
++    .then(all { assert(s.phase == "push_send" and s.sent == 0 and s.remote == 0 and safe), done })
+     .then(send_ok.fail())
+-    .then(all { assert(s.sent == 0 and s.remote == 0 and safe), done })
+   run killed_push_landed_run = init_with(true, true, 0).then(scan_with(true)).then(prepare).then(update_ok)
+     .then(observe_with(true)).then(sync).then(next_step).then(read_remote_with(true)).then(send_ok).then(kill)
+     .then(read_remote_with(true))
+diff --git a/odin/instancepatch/proofs/Resolve.lean b/odin/instancepatch/proofs/Resolve.lean
+index a2289cb..8222b03 100644
+--- a/odin/instancepatch/proofs/Resolve.lean
++++ b/odin/instancepatch/proofs/Resolve.lean
+@@ -20,7 +20,7 @@ theorem resolve_sound (base m : Nat) (ps : List (Option Nat))
+   cases ps with
+   | nil => simp [resolve] at h
+   | cons p ps =>
+-    unfold resolve at h
++    simp only [resolve] at h
+     split at h
+     · rename_i hc
+       have hm : need base p = m := Option.some.inj h
+@@ -36,7 +36,7 @@ theorem resolve_keeps_base (base m : Nat) (ps : List (Option Nat))
+   cases ps with
+   | nil => simp [resolve] at h
+   | cons p ps =>
+-    unfold resolve at h
++    simp only [resolve] at h
+     split at h
+     · rename_i hc
+       have hm : need base p = m := Option.some.inj h
+@@ -61,5 +61,5 @@ theorem resolve_complete (base m : Nat) (ps : List (Option Nat)) (hne : ps ≠ [
+       · intro q hq
+         rw [hp]
+         exact hall q (List.mem_cons.mpr (Or.inr hq))
+-    unfold resolve
+-    rw [if_pos hc, hp]
++    simp only [resolve]
++    rw [ite_eq_left hc, hp]
+diff --git a/odin/nodecatalog/local/load_darwin.odin b/odin/nodecatalog/local/load_darwin.odin
+index 5a50cd2..7a1de7e 100644
+--- a/odin/nodecatalog/local/load_darwin.odin
++++ b/odin/nodecatalog/local/load_darwin.odin
+@@ -40,10 +40,12 @@ load_through :: proc(c: ^nc.Collector, request: nc.Request, roots: Roots, alloca
+ 		return nc.fail(c, .Out_Of_Memory)
+ 	}
+ 	defer virtual.arena_destroy(&arena)
+-	context.allocator = virtual.arena_allocator(&arena)
++	memory := virtual.arena_allocator(&arena)
+ 	if front.wrap != nil {
+-		context.allocator = front.wrap(front.ctx, context.allocator)
++		memory = front.wrap(front.ctx, memory)
+ 	}
++	// Set in this scope: a context set inside an if block ends with that block.
++	context.allocator = memory
+ 	context.temp_allocator = context.allocator
+ 	if !nc.add_builtins(c) {
+ 		return false
+diff --git a/odin/pdfwrite/proofs/Write.lean b/odin/pdfwrite/proofs/Write.lean
+index 917485e..3e3d63b 100644
+--- a/odin/pdfwrite/proofs/Write.lean
++++ b/odin/pdfwrite/proofs/Write.lean
+@@ -41,14 +41,14 @@ theorem schedule_conserves (r c r' : Nat) (h : schedule r c = some r') : r' + c
+ 
+ theorem schedule_exact (r : Nat) : schedule r r = some 0 := by
+   unfold schedule
+-  rw [if_pos (Nat.le_refl r), Nat.sub_self]
++  rw [ite_eq_left (Nat.le_refl r), Nat.sub_self]
+ 
+ theorem schedule_over (r : Nat) : schedule r (r + 1) = none := by
+   unfold schedule
+-  rw [if_neg (by omega)]
++  rw [ite_eq_right (by omega)]
+ 
+ -- `charge` in limits.odin: the probe, form, key and hop counters of one
+--- command admit work by subtraction, before it runs.
++-- command accept work by subtraction, before it runs.
+ def charge (cap used n : Nat) : Option Nat :=
+   if used ≤ cap ∧ n ≤ cap - used then some (used + n) else none
+ 
+@@ -62,13 +62,13 @@ theorem charge_conserves (cap used n used' : Nat) (h : charge cap used n = some
+ 
+ theorem charge_exact (cap used : Nat) (h : used ≤ cap) : charge cap used (cap - used) = some cap := by
+   unfold charge
+-  rw [if_pos ⟨h, Nat.le_refl _⟩]
++  rw [ite_eq_left ⟨h, Nat.le_refl _⟩]
+   congr 1
+   omega
+ 
+-theorem charge_over (cap used : Nat) (h : used ≤ cap) : charge cap used (cap - used + 1) = none := by
++theorem charge_over (cap used : Nat) : charge cap used (cap - used + 1) = none := by
+   unfold charge
+-  rw [if_neg (by omega)]
++  rw [ite_eq_right (by omega)]
+ 
+ -- One search of `charge_scan` in subset.odin costs its pairs and one.
+ def scanCost (pairs : Nat) : Nat := pairs + 1
+@@ -76,14 +76,14 @@ def scanCost (pairs : Nat) : Nat := pairs + 1
+ theorem scan_admitted_exact (cap pairs : Nat) (h : scanCost pairs ≤ cap) :
+     charge cap (cap - scanCost pairs) (scanCost pairs) = some cap := by
+   unfold charge
+-  rw [if_pos ⟨Nat.sub_le _ _, by omega⟩]
++  rw [ite_eq_left ⟨Nat.sub_le _ _, by omega⟩]
+   congr 1
+   omega
+ 
+ theorem scan_refused_one_short (cap pairs : Nat) (h : scanCost pairs ≤ cap) :
+     charge cap (cap - scanCost pairs + 1) (scanCost pairs) = none := by
+   unfold charge
+-  rw [if_neg (by unfold scanCost at *; omega)]
++  rw [ite_eq_right (by unfold scanCost at *; omega)]
+ 
+ -- The member spans of `open_object_stream` in source.odin: offsets increase
+ -- and stay below the body length, and each span ends at the next offset.
+diff --git a/odin/pdfwrite/tests/check.py b/odin/pdfwrite/tests/check.py
+index 32e93ea..c04c0ca 100644
+--- a/odin/pdfwrite/tests/check.py
++++ b/odin/pdfwrite/tests/check.py
+@@ -383,6 +383,9 @@ def rotations(path):
+ A = [("A-1", 200, 300), ("A-2", 210, 310), ("A-3", 220, 320)]
+ B = [("B-1", 400, 500), ("B-2", 410, 510)]
+ 
++FONT_REFUSED = b"noko: error: the PDF uses an unsupported feature (unsupported-content)\n"
++VALID = {"schema": "noko.pdf.validate/1", "valid": True, "findings": []}
++
+ # --- sections -----------------------------------------------------------------------------------
+ 
+ 
+@@ -396,7 +399,18 @@ def pages_section():
+     result = succeed("merge", "merge", a, b, "--output", out)
+     check(result.get("operation") == "merge" and result.get("outputs") == [str(out)], f"merge line {result}")
+     check(texts(out) == ["A-1", "A-2", "A-3", "B-1", "B-2"], "merge order")
+-    succeed("validate merged", "validate", out)
++    # Fonts are outside the strict subset of noko-pdf-inspection.md, before and after.
++    for path in (a, b, out):
++        proc = run("validate", path)
++        check((proc.returncode, proc.stdout, proc.stderr) == (4, b"", FONT_REFUSED),
++              f"validate {path.name}: exit {proc.returncode} {proc.stdout!r} {proc.stderr!r}")
++    plain_a = area.put("plain-a.pdf", oracle.document(A, title="Alpha", plain=True))
++    plain_b = area.put("plain-b.pdf", oracle.document(B, title="Beta", plain=True))
++    plain = area.out / "plain-merged.pdf"
++    succeed("merge plain", "merge", plain_a, plain_b, "--output", plain)
++    for path, count in ((plain_a, 3), (plain_b, 2), (plain, 5)):
++        line = succeed(f"validate {path.name}", "validate", path)
++        check(line == VALID | {"pageCount": count}, f"validate {path.name}: {line}")
+ 
+     cases = [
+         ("extract", ["extract-pages", a, "--pages", "3,1"], ["A-3", "A-1"]),
+diff --git a/odin/pdfwrite/tests/oracle.py b/odin/pdfwrite/tests/oracle.py
+index 0386409..bd088c3 100644
+--- a/odin/pdfwrite/tests/oracle.py
++++ b/odin/pdfwrite/tests/oracle.py
+@@ -216,9 +216,10 @@ def _hex(data):
+ # --- documents --------------------------------------------------------------------------------
+ 
+ 
+-def document(pages, title=None, outline=False, handler=None, file_id=bytes(range(16))):
++def document(pages, title=None, outline=False, handler=None, file_id=bytes(range(16)), plain=False):
+     """pages: a list of (mark, width, height). Each page shows its mark in
+-    Helvetica. outline adds one top level bookmark per page. With a handler
++    Helvetica. plain leaves out the font and the text: each page fills a
++    rectangle, which the strict `noko pdf validate` admits. outline adds one top level bookmark per page. With a handler
+     every string and stream outside the encryption dictionary is encrypted."""
+     count = len(pages)
+     font = 3
+@@ -242,12 +243,14 @@ def document(pages, title=None, outline=False, handler=None, file_id=bytes(range
+     objects[1] = catalog + b" >>"
+     kids = b" ".join(b"%d 0 R" % (first_page + i) for i in range(count))
+     objects[2] = b"<< /Type /Pages /Kids [" + kids + b"] /Count %d >>" % count
+-    objects[font] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
++    if not plain:
++        objects[font] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+     for i, (mark, width, height) in enumerate(pages):
+         objects[first_page + i] = (
+             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %d %d] /Contents %d 0 R "
+-            b"/Resources << /Font << /F1 %d 0 R >> >> >>" % (width, height, first_content + i, font))
+-        data = b"BT /F1 24 Tf 20 40 Td (%s) Tj ET" % mark.encode("ascii")
++            b"/Resources %s >>" % (width, height, first_content + i,
++                                   b"<< >>" if plain else b"<< /Font << /F1 %d 0 R >> >>" % font))
++        data = b"20 40 24 24 re f" if plain else b"BT /F1 24 Tf 20 40 Td (%s) Tj ET" % mark.encode("ascii")
+         if handler:
+             data = handler.encrypt(first_content + i, data)
+         objects[first_content + i] = b"<< /Length %d >>\nstream\n" % len(data) + data + b"\nendstream"
+diff --git a/odin/pluginexec/local/config_darwin.odin b/odin/pluginexec/local/config_darwin.odin
+index 1085939..29bc2d3 100644
+--- a/odin/pluginexec/local/config_darwin.odin
++++ b/odin/pluginexec/local/config_darwin.odin
+@@ -102,7 +102,8 @@ project_enrolls_catalog :: proc(env: Env, work: string) -> (declared, ok: bool)
+ // then is config complete: a lost allocation is a problem, never a default.
+ @(private)
+ load_config :: proc(env: Env, work: string) -> (config: Config, problem: string) {
+-	if env.fault != nil && env.fault.config_memory.procedure != nil {context.allocator = env.fault.config_memory}
++	// Set in this scope: a context set inside an if block ends with that block.
++	context.allocator = env.fault.config_memory if env.fault != nil && env.fault.config_memory.procedure != nil else context.allocator
+ 	roots := policy_store.Roots{config_base(env), work, env.home}
+ 	text, err := policy_store.show(roots, context.allocator)
+ 	if err != .None {return config, policy_store.error_text(err)}
+diff --git a/odin/providertransport/launch_darwin_test.odin b/odin/providertransport/launch_darwin_test.odin
+index e139c6c..9bf6a80 100644
+--- a/odin/providertransport/launch_darwin_test.odin
++++ b/odin/providertransport/launch_darwin_test.odin
+@@ -14,6 +14,7 @@ import "core:mem"
+ // Only the witness replay uses these, and only when traces are passed in.
+ @(require) import "core:encoding/json"
+ @(require) import "core:fmt"
++@(require) import "core:log"
+ @(require) import "core:os"
+ @(require) import "core:strings"
+ import "core:sync"
+@@ -1242,7 +1243,7 @@ run_race :: proc(slot: ^Trust_Slot, fx: ^Fx, refuse_thread, refuse_open: int, st
+ 	m: Meet
+ 	for i in 0 ..< RACERS {
+ 		old := context.allocator
+-		if refuse_thread == i + 1 { context.allocator = REFUSING }
++		context.allocator = REFUSING if refuse_thread == i + 1 else old
+ 		// lifetime: slot and fx are the caller's, m and racers[i] are this frame's. All are
+ 		// used only until the join below.
+ 		threads[i] = thread.create_and_start_with_poly_data(Racer_Job{slot = slot, fx = fx, meet = &m, out = &racers[i], refuse = refuse_open == i + 1, stop_on_spawn = stop_on_spawn}, race)
+@@ -1430,7 +1431,7 @@ run_drainers :: proc(slot: ^Trust_Slot, refuse_thread: int) -> (ok: [2]bool, set
+ 	set_up = true
+ 	for i in 0 ..< len(threads) {
+ 		old := context.allocator
+-		if refuse_thread == i + 1 { context.allocator = REFUSING }
++		context.allocator = REFUSING if refuse_thread == i + 1 else old
+ 		// lifetime: slot is the caller's, m and ok are this frame's, joined below.
+ 		threads[i] = thread.create_and_start_with_poly_data(Drainer_Job{slot = slot, meet = &m, ok = &ok[i]}, drain_together)
+ 		context.allocator = old
+@@ -2013,7 +2014,7 @@ when SLOT_TRACE_DIR != "" {
+ 			testing.expect(t, seen[outcome], outcome)
+ 		}
+ 		// The gate runs this once with every other test and requires this line.
+-		testing.log(t, "slot witness replay completed")
++		log.info("slot witness replay completed")
+ 	}
+ }
+ 
+diff --git a/odin/runstate/dynamic_wave.qnt b/odin/runstate/dynamic_wave.qnt
+index 15592cb..663f07b 100644
+--- a/odin/runstate/dynamic_wave.qnt
++++ b/odin/runstate/dynamic_wave.qnt
+@@ -28,7 +28,7 @@ module dynamic_wave {
+   var status: str
+   var inp: Input
+ 
+-  pure def input(op:str, item:int): Input = {op:op, item:item, cancel:false, items:0, conc:0, limit:0}
++  pure def input(op:str, k:int): Input = {op:op, item:k, cancel:false, items:0, conc:0, limit:0}
+ 
+   action emit(s:State, st:str, i:Input): bool = all { cur' = s, status' = st, inp' = i }
+   action note(st:str, op:str): bool = emit(cur, st, input(op, 0))
+diff --git a/odin/sandbox/cli/run_darwin.odin b/odin/sandbox/cli/run_darwin.odin
+index a5ed666..a207c7f 100644
+--- a/odin/sandbox/cli/run_darwin.odin
++++ b/odin/sandbox/cli/run_darwin.odin
+@@ -93,11 +93,18 @@ handle_signals :: proc() {
+ 		hup_ignored = false
+ 	}
+ 	if !hup_ignored {posix.signal(.SIGHUP, on_signal)}
+-	// An ignored SIGCHLD survives exec and discards the status that run waits for.
+-	when sandbox.MUTANT != "chld_ignored" {
+-		reap := posix.SIG_DFL
+-		posix.signal(.SIGCHLD, cast(proc "c" (posix.Signal))reap)
++	// An ignored SIGCHLD can discard the status that run waits for. macOS keeps
++	// the status when the ignore was inherited through exec, POSIX does not
++	// promise it, so the default is always set. The mutant keeps an
++	// inherited ignore in force.
++	reap := posix.SIG_DFL
++	when sandbox.MUTANT == "chld_ignored" {
++		inherited: posix.sigaction_t
++		if posix.sigaction(.SIGCHLD, nil, &inherited) == .OK && rawptr(inherited.sa_handler) == posix.SIG_IGN {
++			reap = posix.SIG_IGN
++		}
+ 	}
++	posix.signal(.SIGCHLD, cast(proc "c" (posix.Signal))reap)
+ 	// run writes to our descriptors: a closed reader must be EPIPE.
+ 	ignore := posix.SIG_IGN
+ 	posix.signal(.SIGPIPE, cast(proc "c" (posix.Signal))ignore)
+diff --git a/odin/sandbox/machine.qnt b/odin/sandbox/machine.qnt
+index 96d5fa2..82a6e0f 100644
+--- a/odin/sandbox/machine.qnt
++++ b/odin/sandbox/machine.qnt
+@@ -177,9 +177,9 @@ module machine {
+         if (act == "term_group") ending + k
+         else if (act == "kill_group") (if (killedEnding > 2 - spared) 2 - spared else killedEnding)
+         else ending,
+-      strayed' = strayed or ((act == "term_group" or act == "kill_group") and leader == "reaped"),
++      strayed' = (strayed or ((act == "term_group" or act == "kill_group") and leader == "reaped")),
+       reaps' = if (act == "reap") reaps + 1 else reaps,
+-      recaused' = recaused or (cause != "none" and decision.cause != cause),
++      recaused' = (recaused or (cause != "none" and decision.cause != cause)),
+       keepFlags,
+       lastAction' = { name: "turn", act: act },
+     }
+diff --git a/odin/specialist/matrix.qnt b/odin/specialist/matrix.qnt
+index 6bd9740..efa0c71 100644
+--- a/odin/specialist/matrix.qnt
++++ b/odin/specialist/matrix.qnt
+@@ -48,9 +48,9 @@ module specialist_matrix {
+     hasNow == hadThen and (not(hasNow) or equal)
+ 
+   // Runs every event in (from, to] that has no job yet.
+-  pure def ranUpTo(runs: int -> int, from: int, to: int): int -> int =
++  pure def ranUpTo(runs: int -> int, from: int, upTo: int): int -> int =
+     EVENTS.fold(runs, (acc, e) =>
+-      if (e > from and e <= to and acc.get(e) == 0) acc.set(e, 1) else acc)
++      if (e > from and e <= upTo and acc.get(e) == 0) acc.set(e, 1) else acc)
+ 
+   pure def arrived(x: State): State =
+     { ...prepared(x, "arrive", "", false), events: x.events + 1 }
+@@ -60,9 +60,9 @@ module specialist_matrix {
+       fetched: { open: true, old: x.position, new: x.events } }
+ 
+   // The first page stores the position only. Old messages start no job.
+-  pure def applied(x: State, from: int, to: int): State =
+-    if (from < 0) { ...x, start: to, position: to }
+-    else { ...x, runs: ranUpTo(x.runs, from, to), position: to }
++  pure def applied(x: State, from: int, upTo: int): State =
++    if (from < 0) { ...x, start: upTo, position: upTo }
++    else { ...x, runs: ranUpTo(x.runs, from, upTo), position: upTo }
+ 
+   pure def accepted(x: State): State =
+     val f = x.fetched
+@@ -121,13 +121,13 @@ module specialist_matrix {
+     val base = prepared(x, "settle", outcome, posts)
+     val send = x.send
+     val age = if (send.expired) WINDOW_S else 0
+-    val next = nextState(outcome, age, send.latched)
+-    { ...base, outcome: next.state, unknown: x.unknown or outcome == "Unknown",
+-      send: { ...send, state: next.state, stale: false, crashed: false,
++    val after = nextState(outcome, age, send.latched)
++    { ...base, outcome: after.state, unknown: x.unknown or outcome == "Unknown",
++      send: { ...send, state: after.state, stale: false, crashed: false,
+         posted: if (posts) send.posted.union(Set(TXN)) else send.posted,
+-        first: next.keep,
+-        latched: if (next.keep) send.latched else false,
+-        expired: if (next.keep) send.expired else false } }
++        first: after.keep,
++        latched: if (after.keep) send.latched else false,
++        expired: if (after.keep) send.expired else false } }
+ 
+   // A superseded attempt reports late. matrix_settle_admit refuses it, and only
+   // its effect at the server remains.
+diff --git a/odin/stepgrant/proofs/StepGrant.lean b/odin/stepgrant/proofs/StepGrant.lean
+index 2eae388..22ed2a7 100644
+--- a/odin/stepgrant/proofs/StepGrant.lean
++++ b/odin/stepgrant/proofs/StepGrant.lean
+@@ -78,7 +78,8 @@ theorem sections_inj : ∀ l m : List (Nat × List Nat), (∀ s ∈ l, Short s.2
+       have split := field_split (hl (k, p) List.mem_cons_self) (hm (j, q) List.mem_cons_self) h.2
+       have rest := ih ys (fun a ha => hl a (List.mem_cons_of_mem _ ha))
+         (fun a ha => hm a (List.mem_cons_of_mem _ ha)) split.2
+-      rw [h.1, split.1, rest]
++      have payload : p = q := split.1
++      rw [h.1, payload, rest]
+ 
+ /-- The kinds with a section, ascending: agent, command, records, plugin,
+ container, git. -/
+diff --git a/odin/voice/model.qnt b/odin/voice/model.qnt
+index 4f9f861..ffe80f6 100644
+--- a/odin/voice/model.qnt
++++ b/odin/voice/model.qnt
+@@ -122,19 +122,19 @@ module model {
+     else if (i.op == "push" or i.op == "tail") {
+       if (mixed(s, i.arg)) { s:s, st:"Unsupported" }
+       else {
+-        val next = pushed(s, i.arg, if (i.op == "push") 2 else 1)
+-        { s:next, st: if (next.failed) "Failed" else "Ok" }
++        val after = pushed(s, i.arg, if (i.op == "push") 2 else 1)
++        { s:after, st: if (after.failed) "Failed" else "Ok" }
+       }
+     }
+     else if (i.op == "flush") {
+-      val next = flushed(s)
+-      { s:next, st: if (next.failed) "Failed" else "Ok" }
++      val after = flushed(s)
++      { s:after, st: if (after.failed) "Failed" else "Ok" }
+     }
+     else if (i.op == "refuse") { s:{ ...s, refuse:true }, st:"Ok" }
+     else if (i.op == "stop") {
+       // Reasons 0 (clean end) and 1 (cancelled) flush. Failures discard.
+-      val next = if (i.arg <= 1) flushed(s) else s
+-      { s:clear(next), st: if (next.failed) "Failed" else if (i.arg <= 1) "Flushed" else "Discarded" }
++      val after = if (i.arg <= 1) flushed(s) else s
++      { s:clear(after), st: if (after.failed) "Failed" else if (i.arg <= 1) "Flushed" else "Discarded" }
+     }
+     else if (i.op == "frame") {
+       // The prefix is admitted or refused. An admitted frame is then delivered
+diff --git a/odin/webdevice/session.qnt b/odin/webdevice/session.qnt
+index 56bb2c8..98a66f8 100644
+--- a/odin/webdevice/session.qnt
++++ b/odin/webdevice/session.qnt
+@@ -13,7 +13,7 @@ module device_session {
+   var out: str
+   var device: str     // waiting, approved, used, cancelled
+   var revoked: bool
+-  var enabled: bool
++  var active: bool
+   var session: int    // token of the stored row, 0 for none
+   var minted: int
+   // Ghost history for the invariant.
+@@ -21,7 +21,7 @@ module device_session {
+   var withdrawn: bool
+   var disabled: bool
+ 
+-  def valid(t: int): bool = t > 0 and session == t and device == "used" and not(revoked) and enabled
++  def valid(t: int): bool = t > 0 and session == t and device == "used" and not(revoked) and active
+ 
+   action record(name: str, t: int, result: str, d: str, r: bool, e: bool, s: int, m: int, given: int): bool = all {
+     op' = name,
+@@ -29,7 +29,7 @@ module device_session {
+     out' = result,
+     device' = d,
+     revoked' = r,
+-    enabled' = e,
++    active' = e,
+     session' = s,
+     minted' = m,
+     delivered' = given,
+@@ -39,39 +39,39 @@ module device_session {
+   }
+ 
+   action init = all {
+-    op' = "init", inToken' = 0, out' = "ok", device' = "waiting", revoked' = false, enabled' = true,
++    op' = "init", inToken' = 0, out' = "ok", device' = "waiting", revoked' = false, active' = true,
+     session' = 0, minted' = 0, delivered' = 0, withdrawn' = false, disabled' = false,
+   }
+ 
+   action approve: bool = {
+-    val ok = device == "waiting" and enabled
++    val ok = device == "waiting" and active
+     record("approve", 0, if (ok) "ok" else "refused", if (ok) "approved" else device,
+-           revoked, enabled, session, minted, delivered)
++           revoked, active, session, minted, delivered)
+   }
+ 
+   action withdraw: bool = {
+     val ok = device != "cancelled"
+     record("withdraw", 0, if (ok) "ok" else "refused", if (device == "waiting") "cancelled" else device,
+-           if (device == "approved" or device == "used") true else revoked, enabled, session, minted, delivered)
++           if (device == "approved" or device == "used") true else revoked, active, session, minted, delivered)
+   }
+ 
+   action disable: bool = record("disable", 0, "ok", device, revoked, false, session, minted, delivered)
+ 
+   action poll: bool =
+-    if (device == "waiting") record("poll", 0, "pending", device, revoked, enabled, session, minted, delivered)
+-    else if (device != "approved") record("poll", 0, "expired", device, revoked, enabled, session, minted, delivered)
+-    else if (revoked or not(enabled)) record("poll", 0, "unauthorized", "used", true, enabled, session, minted, delivered)
+-    else record("poll", 0, "authorized", "used", false, enabled, minted + 1, minted + 1, minted + 1)
++    if (device == "waiting") record("poll", 0, "pending", device, revoked, active, session, minted, delivered)
++    else if (device != "approved") record("poll", 0, "expired", device, revoked, active, session, minted, delivered)
++    else if (revoked or not(active)) record("poll", 0, "unauthorized", "used", true, active, session, minted, delivered)
++    else record("poll", 0, "authorized", "used", false, active, minted + 1, minted + 1, minted + 1)
+ 
+   // The session is stored, then the device commit is lost.
+   action pollLost: bool = all {
+-    device == "approved" and not(revoked) and enabled and minted < 3,
+-    record("pollLost", 0, "unavailable", device, revoked, enabled, minted + 1, minted + 1, delivered),
++    device == "approved" and not(revoked) and active and minted < 3,
++    record("pollLost", 0, "unavailable", device, revoked, active, minted + 1, minted + 1, delivered),
+   }
+ 
+   action status(t: int): bool = all {
+     t <= minted,
+-    record("status", t, if (valid(t)) "signed-in" else "signed-out", device, revoked, enabled,
++    record("status", t, if (valid(t)) "signed-in" else "signed-out", device, revoked, active,
+            if (session == t and not(valid(t))) 0 else session, minted, delivered),
+   }
+ 
+diff --git a/odin/webeditor/drafts.qnt b/odin/webeditor/drafts.qnt
+index 665f3b8..e8ad90a 100644
+--- a/odin/webeditor/drafts.qnt
++++ b/odin/webeditor/drafts.qnt
+@@ -35,14 +35,14 @@ module workflow_drafts {
+     else best)
+ 
+   action record(name: str, i: int, r: int, g: bool, result: str, list: List[Slot],
+-                next: int, age: int, saved: bool, late: bool): bool = all {
++                fresh: int, age: int, saved: bool, late: bool): bool = all {
+     op' = name,
+     inSlot' = i,
+     inRev' = r,
+     inGood' = g,
+     out' = result,
+     slots' = list,
+-    nextRev' = next,
++    nextRev' = fresh,
+     serial' = age,
+     savedGood' = saved,
+     lateChange' = late,
+diff --git a/odin/workflowcall/calls.qnt b/odin/workflowcall/calls.qnt
+index a8ef973..b5e6bd5 100644
+--- a/odin/workflowcall/calls.qnt
++++ b/odin/workflowcall/calls.qnt
+@@ -9,7 +9,7 @@
+ // up: the owner of the root run lives
+ // step: 0 dispatched, 1 creating, 2 child open, 3 closed
+ // at: the try the last decision named
+-// action: the last decision, 0 none, 1 create, 2 reopen, 3 refuse,
++// decided: the last decision, 0 none, 1 create, 2 reopen, 3 refuse,
+ //         4 uncertain
+ // child: 0 none, 1 running, 2 succeeded, 3 failed, 4 uncertain
+ // effect: the one external effect of the child, 0 none, 1 open, 2 done
+@@ -17,7 +17,7 @@
+ //          4 ambiguous
+ module calls {
+   type State = {
+-    tries: List[int], up: bool, step: int, at: int, action: int, child: int, effect: int,
++    tries: List[int], up: bool, step: int, at: int, decided: int, child: int, effect: int,
+     starts: int, repeatable: bool, stopped: bool, outcome: int, acked: bool
+   }
+   type Input = { op: str, value: int, repeatable: bool }
+@@ -30,7 +30,7 @@ module calls {
+   action emit(s: State, i: Input): bool = all { cur' = s, inp' = i }
+ 
+   action init_with(repeatable: bool): bool = all {
+-    cur' = { tries: [0, 0, 0, 0], up: true, step: 0, at: 0, action: 0, child: 0, effect: 0,
++    cur' = { tries: [0, 0, 0, 0], up: true, step: 0, at: 0, decided: 0, child: 0, effect: 0,
+       starts: 0, repeatable: repeatable, stopped: false, outcome: 0, acked: true },
+     inp' = { op: "init", value: 0, repeatable: repeatable }
+   }
+@@ -45,18 +45,18 @@ module calls {
+     val candidates = 0.to(3).filter(i => cur.tries.nth(i) != 3 and cur.tries.nth(i) != 1)
+     val first = candidates.fold(4, (a, i) => if (i < a) i else a)
+     if (first == 4)
+-      emit({ ...cur, action: 3, at: 0, step: 3, outcome: 2 }, input("look", 0))
++      emit({ ...cur, decided: 3, at: 0, step: 3, outcome: 2 }, input("look", 0))
+     else if (cur.tries.nth(first) == 0 and 0.to(3).exists(j => j > first and cur.tries.nth(j) != 0))
+       // Evidence behind an absent try: an earlier reservation was lost.
+-      emit({ ...cur, action: 4, at: first, step: 3, outcome: 4 }, input("look", 0))
++      emit({ ...cur, decided: 4, at: first, step: 3, outcome: 4 }, input("look", 0))
+     else if (cur.tries.nth(first) == 0)
+-      emit({ ...cur, action: 1, at: first, step: 1 }, input("look", 0))
++      emit({ ...cur, decided: 1, at: first, step: 1 }, input("look", 0))
+     else if (cur.tries.nth(first) == 4)
+-      emit({ ...cur, action: 4, at: first, step: 3, outcome: 4 }, input("look", 0))
++      emit({ ...cur, decided: 4, at: first, step: 3, outcome: 4 }, input("look", 0))
+     else {
+       // Reopen: an open effect is launched again only if it is repeatable.
+       val cut = cur.child == 1 and cur.effect == 1
+-      emit({ ...cur, action: 2, at: first, step: 2,
++      emit({ ...cur, decided: 2, at: first, step: 2,
+         starts: cur.starts + (if (cut and cur.repeatable) 1 else 0),
+         child: if (cut and not(cur.repeatable)) 4 else cur.child,
+         effect: if (cut and not(cur.repeatable)) 2 else cur.effect }, input("look", 0))
+@@ -114,7 +114,7 @@ module calls {
+   // The owner and every worker die. The stored cells and the child stay.
+   action crash = all {
+     cur.up, cur.step < 3,
+-    emit({ ...cur, up: false, step: 0, action: 0, stopped: false, acked: true }, input("crash", 0))
++    emit({ ...cur, up: false, step: 0, decided: 0, stopped: false, acked: true }, input("crash", 0))
+   }
+   action recover = all {
+     not(cur.up),
+@@ -137,7 +137,7 @@ module calls {
+   val successIsProven = cur.outcome == 1 implies cur.child == 2
+   val uncertainStaysOpen = cur.child == 4 implies (cur.outcome != 1 and cur.outcome != 2)
+   // A conflicting reservation closes the call over a child nobody drives.
+-  val closedIsQuiet = (cur.step == 3 and cur.up) implies (cur.child != 1 or cur.action == 4)
++  val closedIsQuiet = (cur.step == 3 and cur.up) implies (cur.child != 1 or cur.decided == 4)
+   val safe = onePublished and nothingAfterConflict and successIsAcked and oneStart and successIsProven and
+     uncertainStaysOpen and closedIsQuiet
+ 
+@@ -151,9 +151,9 @@ module calls {
+   run debris_run = init_with(false).then(lose).then(lose).then(lose).then(create).then(succeed)
+     .then(all { assert(cur.outcome == 1 and cur.at == 3 and cur.starts == 1 and safe), done })
+   run refused_run = init_with(false).then(lose).then(lose).then(lose).then(lose).then(look)
+-    .then(all { assert(cur.action == 3 and cur.starts == 0 and safe), done })
++    .then(all { assert(cur.decided == 3 and cur.starts == 0 and safe), done })
+   run reopen_run = init_with(false).then(create).then(crash).then(recover).then(look)
+-    .then(all { assert(cur.action == 2 and cur.at == 0 and cur.child == 1 and safe), done })
++    .then(all { assert(cur.decided == 2 and cur.at == 0 and cur.child == 1 and safe), done })
+     .then(succeed)
+     .then(all { assert(cur.outcome == 1 and cur.starts == 1 and safe), done })
+   run repeat_run = init_with(true).then(create).then(launch).then(crash).then(recover).then(look)
+@@ -163,7 +163,7 @@ module calls {
+     .then(all { assert(cur.outcome == 4 and cur.starts == 1 and safe), done })
+   run damaged_run = init_with(false).then(create).then(launch).then(effect_end).then(child_end(2)).then(crash)
+     .then(damage(0)).then(recover).then(look)
+-    .then(all { assert(cur.action == 4 and cur.outcome == 4 and cur.starts == 1 and safe), done })
++    .then(all { assert(cur.decided == 4 and cur.outcome == 4 and cur.starts == 1 and safe), done })
+   run damaged_debris_run = init_with(false).then(look).then(reserve).then(crash).then(damage(0)).then(recover)
+     .then(create).then(succeed)
+     .then(all { assert(cur.outcome == 1 and cur.at == 1 and cur.starts == 1 and safe), done })
+@@ -171,7 +171,7 @@ module calls {
+   // child in the next try. Then the first reservation is lost.
+   run gap_run = init_with(false).then(lose).then(create).then(launch).then(effect_end).then(crash)
+     .then(forget(0)).then(recover).then(look)
+-    .then(all { assert(cur.action == 4 and cur.outcome == 4 and cur.starts == 1 and cur.at == 0 and safe), done })
++    .then(all { assert(cur.decided == 4 and cur.outcome == 4 and cur.starts == 1 and cur.at == 0 and safe), done })
+   run unacked_run = init_with(false).then(create).then(launch).then(effect_end).then(child_end(2)).then(unacked)
+     .then(settle)
+     .then(all { assert(cur.outcome == 4 and cur.starts == 1 and safe), done })
+diff --git a/odin/workflowcall/replay/main.odin b/odin/workflowcall/replay/main.odin
+index 726ba46..f85a011 100644
+--- a/odin/workflowcall/replay/main.odin
++++ b/odin/workflowcall/replay/main.odin
+@@ -14,7 +14,7 @@ import wc ".."
+ State :: struct {
+ 	tries: [wc.MAX_TRIES]int, // the model's stored cells
+ 	up, acked: bool,
+-	step, at, action, child, effect, starts, outcome: int,
++	step, at, decided, child, effect, starts, outcome: int,
+ 	repeatable, stopped: bool,
+ }
+ 
+@@ -46,7 +46,7 @@ decode_action :: proc(row: q.Record, a: mem.Allocator) -> (v: Action, err: q.Dec
+ 
+ decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: State, err: q.Decode_Error) {
+ 	r := q.expect_record(q.field_value(row, "cur")) or_return
+-	q.require_exact_fields(r, {"tries", "up", "step", "at", "action", "child", "effect", "starts", "repeatable",
++	q.require_exact_fields(r, {"tries", "up", "step", "at", "decided", "child", "effect", "starts", "repeatable",
+ 	                           "stopped", "outcome", "acked"}) or_return
+ 	cells := q.expect_list(q.field_value(r, "tries")) or_return
+ 	if len(cells) != wc.MAX_TRIES {return e, bad("tries")}
+@@ -59,7 +59,7 @@ decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: State, err: q.De
+ 	e.up = flag(r, "up") or_return
+ 	e.step = number(r, "step") or_return
+ 	e.at = number(r, "at") or_return
+-	e.action = number(r, "action") or_return
++	e.decided = number(r, "decided") or_return
+ 	e.child = number(r, "child") or_return
+ 	e.effect = number(r, "effect") or_return
+ 	e.starts = number(r, "starts") or_return
+@@ -96,14 +96,14 @@ apply_step :: proc(s: ^State, a: Action) -> bool {
+ 		for cell, i in s.tries {tries[i] = probe(cell)}
+ 		action, try := wc.decide_call(tries)
+ 		switch action {
+-		case .Create: s.action, s.at, s.step = 1, try, 1
++		case .Create: s.decided, s.at, s.step = 1, try, 1
+ 		case .Reopen:
+-			s.action, s.at, s.step = 2, try, 2
++			s.decided, s.at, s.step = 2, try, 2
+ 			if s.child == 1 && s.effect == 1 {
+ 				if s.repeatable {s.starts += 1} else {s.child, s.effect = 4, 2}
+ 			}
+-		case .Refuse: s.action, s.at, s.step, s.outcome = 3, try, 3, 2
+-		case .Uncertain: s.action, s.at, s.step, s.outcome = 4, try, 3, 4
++		case .Refuse: s.decided, s.at, s.step, s.outcome = 3, try, 3, 2
++		case .Uncertain: s.decided, s.at, s.step, s.outcome = 4, try, 3, 4
+ 		}
+ 	case "reserve": s.tries[s.at] = 1
+ 	case "publish": s.tries[s.at], s.child, s.step = 2, 1, 2
+@@ -136,7 +136,7 @@ apply_step :: proc(s: ^State, a: Action) -> bool {
+ 		}
+ 		s.step = 3
+ 	case "cancel": s.stopped = true
+-	case "crash": s.up, s.step, s.action, s.stopped, s.acked = false, 0, 0, false, true
++	case "crash": s.up, s.step, s.decided, s.stopped, s.acked = false, 0, 0, false, true
+ 	case "recover": s.up = true
+ 	case: return false
+ 	}
+@@ -148,7 +148,7 @@ compare :: proc(s: ^State, e: State, diffs: ^[dynamic]q.Field_Diff) -> bool {
+ 	ok = q.check_field(diffs, "up", e.up, s.up) && ok
+ 	ok = q.check_field(diffs, "step", e.step, s.step) && ok
+ 	ok = q.check_field(diffs, "at", e.at, s.at) && ok
+-	ok = q.check_field(diffs, "action", e.action, s.action) && ok
++	ok = q.check_field(diffs, "decided", e.decided, s.decided) && ok
+ 	ok = q.check_field(diffs, "child", e.child, s.child) && ok
+ 	ok = q.check_field(diffs, "effect", e.effect, s.effect) && ok
+ 	ok = q.check_field(diffs, "starts", e.starts, s.starts) && ok
+diff --git a/odin/workflowconvert/proofs/Report.lean b/odin/workflowconvert/proofs/Report.lean
+index e146b28..13dd438 100644
+--- a/odin/workflowconvert/proofs/Report.lean
++++ b/odin/workflowconvert/proofs/Report.lean
+@@ -134,13 +134,13 @@ theorem read_conserves (limit used size used' : Nat) (h : used ≤ limit)
+ theorem read_exact (limit used : Nat) (h : used ≤ limit) :
+     admitRead limit used (limit - used) = some limit := by
+   unfold admitRead
+-  rw [if_pos (Nat.le_refl _)]
++  rw [ite_eq_left (Nat.le_refl _)]
+   congr 1
+   omega
+ 
+ theorem read_over (limit used : Nat) : admitRead limit used (limit - used + 1) = none := by
+   unfold admitRead
+-  rw [if_neg (by omega)]
++  rw [ite_eq_right (by omega)]
+ 
+ theorem search_conserves (limit used len used' : Nat)
+     (a : admitSearch limit used len = some used') : used' = used + len + 1 ∧ used' ≤ limit := by
+@@ -153,6 +153,6 @@ theorem search_conserves (limit used len used' : Nat)
+ theorem search_refused_before_overflow (limit used len : Nat) (h : limit - used ≤ len) :
+     admitSearch limit used len = none := by
+   unfold admitSearch
+-  rw [if_neg (by omega)]
++  rw [ite_eq_right (by omega)]
+ 
+ end ConvertReport
+diff --git a/odin/workflowconvert/publish.qnt b/odin/workflowconvert/publish.qnt
+index 8ea5815..b437d7f 100644
+--- a/odin/workflowconvert/publish.qnt
++++ b/odin/workflowconvert/publish.qnt
+@@ -133,8 +133,8 @@ module publish {
+       owned' = false,
+       pending' = pending - 1,
+       committed' = if (acts and renamed) committed + 1 else committed,
+-      foreignPublished' = foreignPublished or (acts and renamed and name == "foreign"),
+-      foreignRemoved' = foreignRemoved or (acts and not(renamed) and name == "foreign"),
++      foreignPublished' = (foreignPublished or (acts and renamed and name == "foreign")),
++      foreignRemoved' = (foreignRemoved or (acts and not(renamed) and name == "foreign")),
+       name' = if (acts) "free" else name,
+       phase' = phase, made' = made, syncs' = syncs,
+       fresh' = fresh, confirmed' = confirmed,
+diff --git a/tests/app_shell/check.py b/tests/app_shell/check.py
+index 14e6325..86cc0a7 100644
+--- a/tests/app_shell/check.py
++++ b/tests/app_shell/check.py
+@@ -271,7 +271,7 @@ def sent_before_display(states):
+     below nextTicket is answered. Each took a send of its own."""
+     before, last = states[-2] if len(states) > 1 else {}, states[-1]
+     record, event = last["c"], last["ev"]
+-    run = number(record["run"])
++    run = number(record["runId"])
+     if not (last["bad"] is True and last["sent"] is True and event["kind"] == "confirm"
+             and event["live"] is True and record["phase"] == "Sent" and run in (1, 2)):
+         return False
+@@ -282,9 +282,9 @@ def sent_before_display(states):
+     issued, answered = number(before["nextTicket"]), members(before["answered"])
+     prior_sends, prior_confirms = number(before["sends"]), number(before["confirms"])
+     return (run in live and live <= {1, 2} and live == members(before["live"])
+-            and number(record["ticket"]) == 0 and number(event["run"]) == 0
++            and number(record["ticket"]) == 0 and number(event["runId"]) == 0
+             and number(event["ticket"]) == 0 and number(last["shown"]) == 0
+-            and armed["phase"] == "Armed" and number(armed["run"]) == run and number(armed["ticket"]) == 0
++            and armed["phase"] == "Armed" and number(armed["runId"]) == run and number(armed["ticket"]) == 0
+             and number(before["shown"]) == 0 and before["bad"] is False and before.get("sent") is False
+             and members(before["outstanding"]) == set() and members(last["outstanding"]) == set()
+             and number(last["nextTicket"]) == issued and members(last["answered"]) == answered
+diff --git a/tests/app_shell/checks_test.py b/tests/app_shell/checks_test.py
+index 00e5cba..b8659a6 100644
+--- a/tests/app_shell/checks_test.py
++++ b/tests/app_shell/checks_test.py
+@@ -77,7 +77,7 @@ def pending(asked, ticket=0):
+ 
+ 
+ def sent(run=1, phase="Sent", ticket=0):
+-    return {"phase": phase, "run": big(run), "ticket": big(ticket)}
++    return {"phase": phase, "runId": big(run), "ticket": big(ticket)}
+ 
+ 
+ def screened(ticket, key):
+@@ -86,7 +86,7 @@ def screened(ticket, key):
+ 
+ 
+ def confirmed(kind="confirm", run=0, ticket=0, live=True):
+-    return {"kind": kind, "run": big(run), "ticket": big(ticket), "live": live}
++    return {"kind": kind, "runId": big(run), "ticket": big(ticket), "live": live}
+ 
+ 
+ def armed(run=1, live=(1, 2), sends=0):
+@@ -644,7 +644,7 @@ class Verdict(unittest.TestCase):
+                 ("a fraction for the detail", "ask", {"seen": {"stamp": big(1), "detail": 0.5}}),
+                 ("true for the key 1", "ask", {"ev": {"kind": "need", "key": True}, "a": {"asked": big(1)}}),
+                 ("a fraction", "confirm", {"shown": 0.5}),
+-                ("a boolean run", "confirm", {"c": {"run": True}}),
++                ("a boolean run", "confirm", {"c": {"runId": True}}),
+                 ("a fraction for a bigint", "confirm", {"shown": {"#bigint": "1.5"}}),
+                 ("a number in a bigint", "confirm", {"shown": {"#bigint": 0}}),
+                 ("a two-character queue", "second request", {"queue": "ab", "answers": []}),
+diff --git a/tests/connectorhost/check.py b/tests/connectorhost/check.py
+index 80b29f3..996bc2d 100644
+--- a/tests/connectorhost/check.py
++++ b/tests/connectorhost/check.py
+@@ -218,8 +218,9 @@ def main():
+                                     "--out-itf", str(target)])
+         traces.append(target)
+     coverage(traces, require)
+-    for bad in ("neverConfirmed", "neverUnknown", "neverStale", "neverDispatched"):
+-        text = run("quint-false-" + bad, ["quint", "run", model, "--backend", "rust", "--invariant", bad,
++    for bad, action in (("neverConfirmed", "admitted"), ("neverUnknown", "step"), ("neverStale", "step"),
++                        ("neverDispatched", "admitted")):
++        text = run("quint-false-" + bad, ["quint", "run", model, "--backend", "rust", "--step", action, "--invariant", bad,
+                                            "--max-steps", "12", "--max-samples", "2000", "--seed", "7"],
+                    expect_fail=True, timeout=900)
+         low = text.lower()
+@@ -269,12 +270,16 @@ def main():
+         require(not fails, f"{label} CLI suite failed:\n" + "\n".join(fails[:12]))
+ 
+     # ---- a seeded defect must break the shipped command ----------------------------------------------------------------------
+-    for mutant, needle in (("drop_owner", "wrong_owner"), ("drop_generation", "stale"), ("equal_expiry", "expired")):
++    # The command also checks owner, generation and expiry before admission, so it hides a
++    # defect of admission alone. These three are seen, each first in the case named here.
++    for mutant, first in (("drop_target", "changed bytes: exit 0 want 1"),
++                          ("allow_downgrade", "reinstall below the floor: exit 0 want 1"),
++                          ("retain_grant", "revoke noko.document.detect: exit 1 stderr b'noko: connector: revoke: corrupt")):
+         binary = work / ("noko-" + mutant)
+         run("noko-build-" + mutant, ["odin", "build", ROOT / "odin/cmd/noko", "-vet", VET, check_modes.tool(), f"-define:HOST_MUTANT={mutant}", f"-out:{binary}"])
+         with (evidence / f"cli-control-{mutant}.log").open("x") as log:
+             fails = cli_oracle.suite(binary, work, "ctl-" + mutant, log=log)
+-        require(fails, f"control {mutant} did not break the CLI oracle")
++        require(fails and fails[0].startswith(first), f"control {mutant} did not break the CLI oracle in its case: {fails[:1]}")
+ 
+     # ---- pristine reruns after every control ---------------------------------------------------------------------------------------
+     run("lean-final", [ROOT / ".raven/raven", "lean", "prove", lean])
+diff --git a/tests/connectorhost/cli_oracle.py b/tests/connectorhost/cli_oracle.py
+index cff22a3..6c469f4 100644
+--- a/tests/connectorhost/cli_oracle.py
++++ b/tests/connectorhost/cli_oracle.py
+@@ -197,6 +197,7 @@ def invoke_parts(stdout):
+ 
+ 
+ CSV = b"name,value\nalpha,42\n"
++SERVICE_LINE = b"    effect:  compiles built-in connectors or reads private DIR once and prints JSON; executes nothing, writes nothing\n"
+ MD = "| name | value |\n| --- | --- |\n| alpha | 42 |"
+ 
+ 
+@@ -321,9 +322,13 @@ def input_dependence_and_refusals(lab):
+     os.chmod(path, 0o644)
+     lab.refused(lab.use("invoke", op, gen, 2, leaf), "loose mode", "unsafe")
+     os.chmod(path, 0o600)
+-    check(lab.use("invoke", op, gen, 2, leaf).returncode == 0, "restored target runs again")
++    # The change time is part of the target, so the links and modes above ended the approval.
++    lab.refused(lab.use("invoke", op, gen, 2, leaf), "restored target", "target_changed")
++    gen = lab.doc(lab.simple("revoke", op, gen, 2), "revoke restored", "noko.connector.change/1").get("generation", gen)
++    gen = lab.doc(lab.activate(op, gen, 2, leaf, second), "reapprove restored", "noko.connector.change/1").get("generation", gen)
++    check(lab.use("invoke", op, gen, 2, leaf).returncode == 0, "reapproved target runs again")
+     lab.refused(lab.use("invoke", op, gen, 2, "missing.csv"), "missing leaf", "missing")
+-    lab.refused(lab.use("invoke", op, gen, 2, "../x"), "dotted leaf", "invalid_request", 1)
++    lab.refused(lab.use("invoke", op, gen, 2, "../x"), "dotted leaf", "invalid_request", 2)
+     lab.put("replacement.csv", second)
+     (Path(lab.input) / "replacement.csv").rename(path)
+     lab.refused(lab.use("invoke", op, gen, 2, leaf), "same bytes, new file", "target_changed")
+@@ -353,30 +358,39 @@ def expiry_and_limits(lab):
+     beyond = b"c" * 500_001
+     lab.put("exact.txt", exact)
+     lab.put("beyond.txt", beyond)
++    gen = lab.doc(lab.simple("remove", op, gen, 2), "remove revoked", "noko.connector.change/1").get("generation", gen)
+     lab.refused(lab.install(op, 1), "downgrade after remove", "downgrade")
++    gen = lab.doc(lab.install(op, 2), "reinstall release 2", "noko.connector.change/1").get("generation", gen)
+     gen = lab.doc(lab.simple("upgrade", op, gen, 2, ["--release", "2", "--new-pin", lab.pin(op, 2)]), "noop upgrade", "noko.connector.change/1").get("generation", gen) \
+         if False else gen
+-    # A second operation with release 1 for the boundary: detect (installed fresh, release 1).
++    # Release 1 for the boundary. Every operation of this store has the floor 2, so detect
++    # starts in a store of its own.
++    first = Lab(lab.binary, lab.base / "limits", lab.log)
++    first.vendor = lab.vendor
++    first.store_id = first.doc(first.run(["connector", "create", "--store", first.store]), "create limits", "noko.connector.create/1").get("store")
++    first.put("exact.txt", exact)
++    first.put("beyond.txt", beyond)
+     d = "noko.document.detect"
+-    dgen = lab.inspect(d).get("generation", 0)
+-    dgen = lab.doc(lab.install(d, 1), "install detect r1", "noko.connector.change/1").get("generation", dgen)
+-    lab.refused(lab.activate(d, dgen, 1, "beyond.txt", beyond), "release 1 beyond 500000", "limit")
+-    check(lab.inspect(d).get("state") == "inactive" and lab.inspect(d).get("generation") == dgen, "refused activation changed the slot")
+-    act = lab.doc(lab.activate(d, dgen, 1, "exact.txt", exact), "release 1 at 500000", "noko.connector.change/1")
++    dgen = first.inspect(d).get("generation", 0)
++    dgen = first.doc(first.install(d, 1), "install detect r1", "noko.connector.change/1").get("generation", dgen)
++    first.refused(first.activate(d, dgen, 1, "beyond.txt", beyond), "release 1 beyond 500000", "limit")
++    first.check(first.inspect(d).get("state") == "inactive" and first.inspect(d).get("generation") == dgen, "refused activation changed the slot")
++    act = first.doc(first.activate(d, dgen, 1, "exact.txt", exact), "release 1 at 500000", "noko.connector.change/1")
+     dgen = act.get("generation", dgen)
+-    ok = lab.use("invoke", d, dgen, 1, "exact.txt")
+-    check(ok.returncode == 0 and json.loads(invoke_parts(ok.stdout)[0]) == {"format": "text"}, "release 1 admits exactly 500000")
+-    lab.refused(lab.use("invoke", d, dgen, 1, "exact.txt", ["--max-input-bytes", "499999"]), "cap minus one", "limit")
+-    dgen = lab.doc(lab.simple("revoke", d, dgen, 1), "revoke", "noko.connector.change/1").get("generation", dgen)
+-    up = lab.doc(lab.simple("upgrade", d, dgen, 1, ["--release", "2", "--new-pin", lab.pin(d, 2)]), "upgrade", "noko.connector.change/1")
++    ok = first.use("invoke", d, dgen, 1, "exact.txt")
++    first.check(ok.returncode == 0 and json.loads(invoke_parts(ok.stdout)[0]) == {"format": "text"}, "release 1 admits exactly 500000")
++    first.refused(first.use("invoke", d, dgen, 1, "exact.txt", ["--max-input-bytes", "499999"]), "cap minus one", "limit")
++    dgen = first.doc(first.simple("revoke", d, dgen, 1), "revoke", "noko.connector.change/1").get("generation", dgen)
++    up = first.doc(first.simple("upgrade", d, dgen, 1, ["--release", "2", "--new-pin", first.pin(d, 2)]), "upgrade", "noko.connector.change/1")
+     dgen = up.get("generation", dgen)
+-    act = lab.doc(lab.activate(d, dgen, 2, "beyond.txt", beyond), "release 2 beyond 500000", "noko.connector.change/1")
++    act = first.doc(first.activate(d, dgen, 2, "beyond.txt", beyond), "release 2 beyond 500000", "noko.connector.change/1")
+     dgen = act.get("generation", dgen)
+-    ok = lab.use("invoke", d, dgen, 2, "beyond.txt")
+-    check(ok.returncode == 0 and json.loads(ok.stdout)["release"] == 2, "release 2 admits the file beyond release 1")
++    ok = first.use("invoke", d, dgen, 2, "beyond.txt")
++    first.check(ok.returncode == 0 and json.loads(ok.stdout)["release"] == 2, "release 2 admits the file beyond release 1")
+     # Handler failures run once and print nothing.
+     lab.put("bad.txt", b"ab\xff")
+-    act = lab.doc(lab.simple("revoke", d, dgen, 2), "revoke", "noko.connector.change/1")
++    act = first.doc(first.simple("revoke", d, dgen, 2), "revoke", "noko.connector.change/1")
++    lab.fails.extend(first.fails)
+     c = "noko.document.convert"
+     cgen = lab.inspect(c).get("generation", 0)
+     cact = lab.doc(lab.activate(c, cgen, 2, "bad.txt", b"ab\xff"), "activate bad text", "noko.connector.change/1")
+@@ -688,7 +702,9 @@ def suite(binary, work, label, log=None):
+     h = lab.run(["connector", "--help"])
+     check(h.returncode == 0 and h.stderr == b"" and b"noko connector" in h.stdout and h.stdout == lab.run(["connector", "-h"]).stdout, "help")
+     root = lab.run(["--help"])
+-    check(root.returncode == 0 and b"connector" not in root.stdout and b"gmail" not in root.stdout, "root discovery changed unexpectedly")
++    # `noko service discover` names its built-in connectors. That line is not discovery.
++    others = root.stdout.replace(SERVICE_LINE, b"", 1)
++    check(root.returncode == 0 and SERVICE_LINE in root.stdout and b"connector" not in others and b"gmail" not in root.stdout, "root discovery changed unexpectedly")
+     check(lab.run(["--help"]).stdout == root.stdout, "root discovery is not deterministic")
+     zero = "0" * 64
+     for args in (["connector"], ["connector", "bogus"], ["connector", "list", "x"], ["connector", "create"],
+diff --git a/tests/device_approve/check.py b/tests/device_approve/check.py
+index 85bcb6c..d72f721 100644
+--- a/tests/device_approve/check.py
++++ b/tests/device_approve/check.py
+@@ -32,7 +32,7 @@ TIMEOUT = 1800
+ WORKERS = 3
+ TEST_COUNT = 12
+ RUNS = ["signIn", "refused", "revokedEarly", "revokedLate", "disabledEarly", "disabledLate", "lost", "lostUnseen"]
+-MODEL_CONTROL = ('(device == "approved" or device == "used")', 'device == "approved"')
++MODEL_CONTROL = ('(device == "approved" or device == "used")', '(device == "approved")')
+ # name -> (file, production text, mutated text, test that must fail)
+ MUTANTS = {
+     "capacity_uses_up": (
+diff --git a/tests/event_reconcile/probe/check.py b/tests/event_reconcile/probe/check.py
+index 658520e..9a9ad33 100644
+--- a/tests/event_reconcile/probe/check.py
++++ b/tests/event_reconcile/probe/check.py
+@@ -42,7 +42,7 @@ PRIVATE_STORE = ["sql_open", "open_handle", "Handle", "derive_token", "cancel_fl
+                  "snapshot_build", "reconcile_bound", "issue_bound", "confirm_bound", "load_bound_row", "fill_bound",
+                  "receive_bound", "bound_frame", "open_bound_sink", "init_schema_bound", "bound_request_ok",
+                  "sql_validate_bound", "derive_store_id", "verify_sink", "issue_and_publish", "confirm", "root_bound",
+-                 "open_handle_inner", "init_schema", "load_row", "check_authority"]
++                 "open_handle_inner", "init_schema", "load_row", "check_authority", "fill_keep"]
+ PUBLIC_POLICY = ["receive_decide", "deliver_decide", "ack_decide", "reconcile_decide", "bound_receive_decide",
+                  "bound_gate", "zero_effects", "parse_binding", "bindings_valid", "next_cursor"]
+ PRIVATE_POLICY = ["read_line", "field", "put", "put_dec"]
+@@ -52,7 +52,7 @@ def check(label, source, expect_ok, must_name=None, package_dir=None):
+     COUNTER[0] += 1
+     d = TMP / f"{COUNTER[0]:03d}-{label}"
+     d.mkdir(mode=0o700)
+-    (d / "main.odin").write_text(source.replace("@PKG@", os.path.relpath(package_dir, d / "x")))
++    (d / "main.odin").write_text(source.replace("@PKG@", os.path.relpath(package_dir, d)))
+     cmd = ["odin", "check", str(d), "-vet", "-no-entry-point"]
+     try:
+         p = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+@@ -74,7 +74,8 @@ def probe(package_dir, alias, public, private, tag):
+     body = "main :: proc() {\n" + "".join(f"\t_ = {alias}.{n}\n" for n in public) + "}\n"
+     check(f"{tag}-public", head + body, True, package_dir=package_dir)
+     for name in private:
+-        check(f"{tag}-private-{name}", head + f"main :: proc() {{\n\t_ = {alias}.{name}\n}}\n", False, must_name=name,
++        check(f"{tag}-private-{name}", head + f"main :: proc() {{\n\t_ = {alias}.{name}\n}}\n", False,
++              must_name=f"'{name}' is not exported by '{alias}'",
+               package_dir=package_dir)
+ 
+ 
+diff --git a/tests/event_reconcile/proofs/check.py b/tests/event_reconcile/proofs/check.py
+index 41072ad..3ab72b9 100644
+--- a/tests/event_reconcile/proofs/check.py
++++ b/tests/event_reconcile/proofs/check.py
+@@ -141,9 +141,19 @@ def pinned_lean():
+     return None
+ 
+ 
++def plain(value):
++    """An ITF value with its integers, {"#bigint": "1"}, as Python integers."""
++    if isinstance(value, dict):
++        if set(value) == {"#bigint"}:
++            return int(value["#bigint"])
++        return {key: plain(held) for key, held in value.items()}
++    if isinstance(value, list):
++        return [plain(held) for held in value]
++    return value
++
++
+ def load_states(path):
+-    data = json.loads(Path(path).read_text())
+-    return data["states"]
++    return plain(json.loads(Path(path).read_text())["states"])
+ 
+ 
+ def reach(path, pred):
+diff --git a/tests/google_docs/check.py b/tests/google_docs/check.py
+index 996c368..af3b0c7 100644
+--- a/tests/google_docs/check.py
++++ b/tests/google_docs/check.py
+@@ -18,8 +18,8 @@ import sys
+ import time
+ 
+ ROOT = Path(__file__).resolve().parents[2]
+-sys.path.insert(0, str(ROOT / "tests/connector_base"))
+-sys.path.insert(0, str(ROOT / "tests/provider_transport/loopback_tls"))
++sys.path.append(str(ROOT / "tests/connector_base"))
++sys.path.append(str(ROOT / "tests/provider_transport/loopback_tls"))
+ from evidence import (arguments, collect, credit, form_pairs, hand, private_ended, private_exited, report,  # noqa: E402
+                       require, run_suite, same, select, self_test, teardown)
+ from pki import Pki  # noqa: E402
+diff --git a/tests/http_models/Gate.qnt b/tests/http_models/Gate.qnt
+index 28b06a1..f40374d 100644
+--- a/tests/http_models/Gate.qnt
++++ b/tests/http_models/Gate.qnt
+@@ -45,13 +45,13 @@ module Gate {
+   // gate_wait checks its stop sources first, so a stopped waiter never tries.
+   action tryGate(i: int): bool = {
+     val won = holder == 0 or NO_GATE
+-    val next = if (won) i else holder
++    val heir = if (won) i else holder
+     all {
+       phase.get(i) == "waiting",
+       or { not(stopped.get(i)), TRY_AFTER_STOP },
+-      holder' = next,
++      holder' = heir,
+       phase' = if (won) phase.set(i, "held") else phase,
+-      obs' = { kind: "try", id: idName(i), out: flag(won), holder: idName(next) },
++      obs' = { kind: "try", id: idName(i), out: flag(won), holder: idName(heir) },
+       slot' = slot, posts' = posts, stopped' = stopped,
+     }
+   }
+@@ -65,10 +65,10 @@ module Gate {
+   }
+ 
+   // open, reserve or validation failed. A failed launch may miss its drain.
+-  action refuseWith(i: int, next: int): bool = all {
++  action refuseWith(i: int, heir: int): bool = all {
+     phase.get(i) == "held",
+     phase' = phase.set(i, "leaving"),
+-    slot' = next,
++    slot' = heir,
+     obs' = NONE, holder' = holder, posts' = posts, stopped' = stopped,
+   }
+   action refuse(i: int): bool = refuseWith(i, slot)
+@@ -77,13 +77,13 @@ module Gate {
+   // A successful dial proves the slot free, then turn_dial gives the gate back.
+   action dialOk(i: int): bool = {
+     val won = holder == i
+-    val next = if (won) 0 else holder
++    val heir = if (won) 0 else holder
+     all {
+       phase.get(i) == "reserved",
+       slot' = 0,
+-      holder' = next,
++      holder' = heir,
+       phase' = phase.set(i, "dialed"),
+-      obs' = { kind: "release", id: idName(i), out: flag(won), holder: idName(next) },
++      obs' = { kind: "release", id: idName(i), out: flag(won), holder: idName(heir) },
+       posts' = posts, stopped' = stopped,
+     }
+   }
+@@ -97,10 +97,10 @@ module Gate {
+   }
+ 
+   // release and supervise: the slot becomes free, or stays with the supervisor.
+-  action dropWith(i: int, next: int): bool = all {
++  action dropWith(i: int, heir: int): bool = all {
+     or { phase.get(i) == "reserved", phase.get(i) == "failed" },
+     phase' = phase.set(i, "leaving"),
+-    slot' = next,
++    slot' = heir,
+     obs' = NONE, holder' = holder, posts' = posts, stopped' = stopped,
+   }
+   action drop(i: int): bool = dropWith(i, if (slot == i) 0 else slot)
+@@ -109,12 +109,12 @@ module Gate {
+   // The deferred turn_leave of perform_ops.
+   action leave(i: int): bool = {
+     val won = holder == i
+-    val next = if (won and not(KEEP_ON_LEAVE)) 0 else holder
++    val heir = if (won and not(KEEP_ON_LEAVE)) 0 else holder
+     all {
+       phase.get(i) == "leaving",
+-      holder' = next,
++      holder' = heir,
+       phase' = phase.set(i, "done"),
+-      obs' = if (KEEP_ON_LEAVE) NONE else { kind: "release", id: idName(i), out: flag(won), holder: idName(next) },
++      obs' = if (KEEP_ON_LEAVE) NONE else { kind: "release", id: idName(i), out: flag(won), holder: idName(heir) },
+       slot' = slot, posts' = posts, stopped' = stopped,
+     }
+   }
+@@ -156,11 +156,11 @@ module Gate {
+   // A second release by a turn that no longer holds the gate.
+   action lateRelease(i: int): bool = {
+     val won = holder == i or RELEASE_UNCHECKED
+-    val next = if (won) 0 else holder
++    val heir = if (won) 0 else holder
+     all {
+       or { phase.get(i) == "dialed", phase.get(i) == "done" },
+-      holder' = next,
+-      obs' = { kind: "release", id: idName(i), out: flag(won), holder: idName(next) },
++      holder' = heir,
++      obs' = { kind: "release", id: idName(i), out: flag(won), holder: idName(heir) },
+       slot' = slot, posts' = posts, phase' = phase, stopped' = stopped,
+     }
+   }
+diff --git a/tests/provider_transport/gate/evidence_test.py b/tests/provider_transport/gate/evidence_test.py
+index 8eb53e5..46273e2 100644
+--- a/tests/provider_transport/gate/evidence_test.py
++++ b/tests/provider_transport/gate/evidence_test.py
+@@ -202,7 +202,7 @@ class CommandPlan(unittest.TestCase):
+     def test_the_gate_and_the_test_name_the_same_runs(self):
+         source = (common.PKG / "launch_darwin_test.odin").read_text()
+         self.assertIn("[?]string{" + ", ".join(f'"{name}"' for name in run.SLOT_RUNS) + "}", source)
+-        self.assertIn(f'testing.log(t, "{run.WITNESS_MARK}")', source)
++        self.assertIn(f'log.info("{run.WITNESS_MARK}")', source)
+ 
+ 
+ class MissingExecutable(unittest.TestCase):
+diff --git a/tests/sandbox_run/check.py b/tests/sandbox_run/check.py
+index 4a9d157..f2d9eaa 100644
+--- a/tests/sandbox_run/check.py
++++ b/tests/sandbox_run/check.py
+@@ -108,6 +108,13 @@ class Case:
+             if process.poll() is None:
+                 os.killpg(process.pid, signal.SIGKILL)
+                 process.wait(timeout=PROCESS_LIMIT)
++        # The verdict is in. A folder that a mutant kept may hold a directory without
++        # any mode bits, which the owner of the output directory could not remove.
++        for parent, names, _ in os.walk(self.app):
++            for name in names:
++                path = os.path.join(parent, name)
++                if not os.path.islink(path):
++                    os.chmod(path, 0o700)
+ 
+ 
+ def confined(code, what):

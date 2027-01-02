@@ -1,8 +1,0 @@
-[[mapping]]
-id = "surface:doctor.report"
-scenarios = ["feat-surface-doctor-report-a61a5ade"]
-
-[[mapping]]
-id = "surface:doctor.storage"
-scenarios = ["feat-surface-doctor-storage-1287f294"]
-

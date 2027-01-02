@@ -1,0 +1,97 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Browser console client regressions</title>
+<pre id="result" data-status="running">Running browser client regressions</pre>
+<script>
+"use strict";
+const result = document.getElementById("result"), frame = document.createElement("iframe");
+const $ = id => frame.contentDocument.getElementById(id);
+const text = id => $(id).textContent;
+const check = (condition, message) => { if (!condition) throw new Error(message); };
+const click = id => {
+  check(!$(id).disabled, id + " is disabled");
+  $(id).click();
+};
+async function wait(description, predicate) {
+  const deadline = performance.now() + 5000;
+  while (!predicate()) {
+    check(performance.now() < deadline, "Timed out waiting for " + description + ": " + text("status"));
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+}
+function lookup(id, control = "find") {
+  $("identity").value = id;
+  click(control);
+}
+async function sources(control) {
+  click(control);
+  await wait("visible sources", () => text("sourceResult") === "1 visible sources." &&
+    text("status").startsWith("Observed."));
+}
+async function selectReceipt() {
+  lookup("fixture");
+  await wait("receipt list", () => text("executions") === "fixture · 1 receipts.");
+  $("receipts").selectedIndex = 0;
+  $("receipts").dispatchEvent(new Event("change", {bubbles: true}));
+  await wait("validated scoped detail", () => !$("cross").disabled);
+  check(text("detail") === "fixture · Workflow demo\nSession 17 · rev 3 · succeeded", "Scoped detail mismatch");
+}
+function clearedReceipts() {
+  check($("receipts").disabled && $("receipts").options.length === 0 &&
+    $("receipts").selectedIndex === -1 && $("cross").disabled, "Stale receipt or cross-check");
+}
+async function cross(expected) {
+  click("cross");
+  check($("cross").disabled && text("detail") === "Reading…", "Cross-check exposed a pending result");
+  await wait(expected, () => text("detail") === expected);
+}
+async function run() {
+  for (const refusal of ["invalid request", "missing", "Stale or conflicting selection", "too large", "unavailable"]) {
+    await sources("connect");
+    await selectReceipt();
+    lookup("missing");
+    await wait("bootstrap refusal " + refusal, () => text("status") === refusal);
+    check(!$("connect").disabled && ["refresh", "find", "environment", "identity", "sources"]
+      .every(id => $(id).disabled), "Bootstrap refusal left workflow controls enabled");
+    check(text("host") === "" && text("support") === "Connect to observe support." &&
+      $("sources").options.length === 0, "Bootstrap refusal left host or source data");
+    clearedReceipts();
+  }
+
+  await sources("connect");
+  await selectReceipt();
+  const match = "Global match · fixture · Workflow demo\nSession 17 · rev 3 · succeeded";
+  await cross(match);
+  check(!$("cross").disabled && $("receipts").selectedIndex === 0, "Global match lost the cross-check anchor");
+  await cross("Global detail · unavailable");
+  check(!$("cross").disabled && $("receipts").selectedIndex === 0, "Recoverable refusal lost the cross-check anchor");
+  await cross(match);
+  await cross("Global detail · Stale or conflicting selection");
+  clearedReceipts();
+
+  await selectReceipt();
+  lookup("../bad", "environment");
+  clearedReceipts();
+  check(text("detail") === "invalid request" && text("executions") === "Find executions again.",
+    "Invalid environment input left old selection data");
+  lookup("", "environment");
+  check(text("detail") === "invalid request", "Invalid lookup retained an instance fallback");
+  await sources("refresh");
+  await selectReceipt();
+  lookup("a".repeat(64));
+  clearedReceipts();
+  check(text("executions") === "invalid request" && text("detail") === "" && $("identity").value === "",
+    "Invalid execution input left old detail or echoed the input");
+
+  const {errors, remaining} = await (await fetch("/requests")).json();
+  check(!errors.length && remaining === 0, "Unexpected HTTP sequence: " + JSON.stringify({errors, remaining}));
+  result.textContent = "PASS browser client BR-1, BR-2 and BR-3";
+  result.dataset.status = "pass";
+}
+frame.onload = () => run().catch(error => {
+  result.textContent = error.message;
+  result.dataset.status = "fail";
+});
+frame.src = "/";
+document.body.append(frame);
+</script>

@@ -1,0 +1,482 @@
+{
+  "version": 1,
+  "model": "tests/taskproof/Interrupt.qnt",
+  "seed": 12345,
+  "currentStatus": "source-only, awaiting coordinator verification and paired replay",
+  "historical": {
+    "role": "negative and provenance evidence, excluded from positive ITF discovery",
+    "modelSha256": "b5ff03398abb919bda7d384cb2f408c498b8b14086d6ef60e1db1b6ca694f191",
+    "reportedReplaySource": "f4615b20e256facbfa8ec10b6c4166196a946c16",
+    "reportedRavenCommit": "9fb5bc05a5e8e5299daec843e15e59b1f72c0258",
+    "binaryDigests": null,
+    "numericExitStatus": null,
+    "provenanceStatus": "reported source and Raven pins only, original binary identities and producer/consumer receipts not supplied",
+    "archives": [
+      {
+        "originalName": "idle_run-2.itf.json",
+        "path": "historical/idle_run-2.baseline.json",
+        "sha256": "5c6ce2fa85901d37f073bdc4f8492a096c2e8cf904705f0e25c575cb2d04c811"
+      },
+      {
+        "originalName": "Interrupt.log",
+        "path": "historical/Interrupt.baseline.log",
+        "sha256": "9a8340056206573db8253239906c3658b5493fdd63a7f49849d0ae86b91e2c13"
+      }
+    ],
+    "evidenceInputs": [
+      {
+        "path": ".riela/evidence/formal-taskremedy-review2.json",
+        "sha256": "71da64ad008bdb09cab3ab98deb4f7f1e2fc052b5c4bc1f87a631e4ed83b7c4d"
+      },
+      {
+        "path": ".riela/evidence/formal-taskremedy-plan.json",
+        "sha256": "7d0669e3025a6fdf7c1718e51ace07f594cbc0123d393907f639e1b629eaf977"
+      },
+      {
+        "path": ".riela/evidence/formal-tp-interrupt-align.json",
+        "sha256": "a7e5bd2d3b3bea0dc8d05ca9453ec10b91a64f3d236b6a1de3ff8d63dbc734d0"
+      },
+      {
+        "path": ".riela/evidence/task-Interrupt2.json",
+        "sha256": "e9430e86e7fc752209ab853a61e99f110d44622d3ec53e27015e2f2c7742507a"
+      }
+    ],
+    "recordedFirstDifference": {
+      "product": "idle_run-2.itf.json",
+      "row": 4,
+      "field": "state.expiry",
+      "expected": 100000000,
+      "actual": 99000000
+    },
+    "idleInputPairing": {
+      "fullRows": 6,
+      "rowMap": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "inputEqualityStatus": "same six source actions, generated product pairing pending",
+      "minimizedPairStatus": "awaiting original-schema reproduction and independent confirmation"
+    },
+    "adjudicatedDifferences": [
+      {
+        "products": [
+          "progress_run-4.itf.json",
+          "wall_regresses_run-5.itf.json",
+          "tick_regresses_run-6.itf.json"
+        ],
+        "row": 4,
+        "old": "expiry 100000000",
+        "amended": "expiry 99000000"
+      },
+      {
+        "products": [
+          "progress_run-4.itf.json",
+          "run-0.itf.json"
+        ],
+        "row": 6,
+        "old": "sample projection retains poll 49000000",
+        "amended": "sample skips the writer, raw elapsed 50 and idle 1"
+      },
+      {
+        "products": [
+          "nested_run-7.itf.json"
+        ],
+        "row": 5,
+        "old": "sample projection retains poll 49000000",
+        "amended": "sample skips the writer, root ordinal 1 and idle 2"
+      },
+      {
+        "products": [
+          "wall_regresses_run-5.itf.json",
+          "tick_regresses_run-6.itf.json"
+        ],
+        "row": 6,
+        "old": "single elapsed 50 and idle 49 with unknown measurement",
+        "amended": "host raw 49/49 and separate effective 50/49 with unknown measurement, native composition open"
+      },
+      {
+        "products": [
+          "late_run-8.itf.json"
+        ],
+        "row": 5,
+        "old": "single host refusal Interrupted",
+        "amended": "host Interrupted and writer Refused/Guard_Evidence_Unavailable"
+      },
+      {
+        "products": [
+          "loss_before_progress_run-31.itf.json"
+        ],
+        "row": 6,
+        "old": "Fenced, ownerLoss, zero publications and safe",
+        "amended": "scan finds the owner, apply refuses Registration_Unverified, full image unchanged"
+      },
+      {
+        "products": [
+          "owner_loss_run-33.itf.json"
+        ],
+        "row": 9,
+        "old": "Fenced, ownerLoss, zero publications and safe",
+        "amended": "scan finds the owner, apply refuses Cancellation_Pending, full stopped image preserved through row 10"
+      },
+      {
+        "products": [
+          "run-1.itf.json"
+        ],
+        "row": 17,
+        "old": "Fenced, ownerLoss",
+        "amended": "requires Cancellation_Pending on the unchanged original input stream"
+      },
+      {
+        "products": [
+          "historical clock paths with queued renewal and delivery at wall zero"
+        ],
+        "old": "queued renewal predicts 100000000 and delivery retains it",
+        "amended": "queued renewal predicts 99000000 and delivery refreshes to 50000000; downstream inputs are still required even if the writer now refuses"
+      }
+    ],
+    "expectedRandomProducts": 1000,
+    "stepsPerRandomProduct": 60,
+    "retainedRandomInputStreams": [
+      {
+        "product": "run-0.itf.json",
+        "sha256": "50a4b9f29e5df0fef24b37057f276b3fad58e6a2297ab8996b66a963a519a12b",
+        "rows": 61,
+        "criticalRow": 6,
+        "status": "digest only, full bytes not supplied in this checkout"
+      },
+      {
+        "product": "run-1.itf.json",
+        "sha256": "3df9e093246c508a9ccc50b99009069ffcdae5099d55f473d1aae7ee23422390",
+        "rows": 61,
+        "criticalRow": 17,
+        "status": "digest only, full bytes not supplied in this checkout"
+      }
+    ]
+  },
+  "directed": {
+    "original": [
+      {
+        "sequence": 0,
+        "product": "last_run-0.itf.json",
+        "rows": 5,
+        "historicalSha256": "642e6e132ea7cd26fa92aae57f9b48b54e58fc4de61db5dfe727283b0a157d21"
+      },
+      {
+        "sequence": 1,
+        "product": "last_reverse_run-1.itf.json",
+        "rows": 5,
+        "historicalSha256": "04ccb37b5946c43c93db0f6b6bd9b32fc234326fd064f762733aba002a672715"
+      },
+      {
+        "sequence": 2,
+        "product": "idle_run-2.itf.json",
+        "rows": 6,
+        "historicalSha256": "5c6ce2fa85901d37f073bdc4f8492a096c2e8cf904705f0e25c575cb2d04c811"
+      },
+      {
+        "sequence": 3,
+        "product": "lease_equality_run-3.itf.json",
+        "rows": 4,
+        "historicalSha256": "453da3eb10f8a99015086e566b20115ae6b023025e816f97ed16bcb654686323"
+      },
+      {
+        "sequence": 4,
+        "product": "progress_run-4.itf.json",
+        "rows": 7,
+        "historicalSha256": "911d45bf11de115d97823609aac3edad1dffb813767f1ca32a3b958ccfe5f594"
+      },
+      {
+        "sequence": 5,
+        "product": "wall_regresses_run-5.itf.json",
+        "rows": 7,
+        "historicalSha256": "d625e2d7727abaf78667b302fea750396f7de48481764c2c702ae71b7a6ce1da"
+      },
+      {
+        "sequence": 6,
+        "product": "tick_regresses_run-6.itf.json",
+        "rows": 7,
+        "historicalSha256": "08248e5ac01f3d4dcfca42bf77253d5e0043d009ddff31b40fd72d2b62e112b5"
+      },
+      {
+        "sequence": 7,
+        "product": "nested_run-7.itf.json",
+        "rows": 6,
+        "historicalSha256": "72fdbabdbc1f99ebf28462a8e0ab797593d239b9c3fe80c349ecb0933ea2e2e3"
+      },
+      {
+        "sequence": 8,
+        "product": "late_run-8.itf.json",
+        "rows": 18,
+        "historicalSha256": "a0074f3a36b134d7c51b3565568631d25e6400faf70cc9ec38928a0b161895af"
+      },
+      {
+        "sequence": 9,
+        "product": "overtaken_run-9.itf.json",
+        "rows": 7,
+        "historicalSha256": "5d71cc18fe22e09c73613be9c281863e9e7498adb22474cad38d3f1c3c1efb92"
+      },
+      {
+        "sequence": 10,
+        "product": "action_run-10.itf.json",
+        "rows": 7,
+        "historicalSha256": "d572e5fdae33b0b67ef49aa0d3f231c66ed178d7d76de6757a57387c0e6c8b7b"
+      },
+      {
+        "sequence": 11,
+        "product": "warn_run-11.itf.json",
+        "rows": 10,
+        "historicalSha256": "3ac04793b18f1d19865038fc53405e8f923aba8fbcd01c532ff30439597dd119"
+      },
+      {
+        "sequence": 12,
+        "product": "idle_fail_false_run-12.itf.json",
+        "rows": 7,
+        "historicalSha256": "4634694d53f97590ebae7a38e372df52b3d0532ee11bece6c3ea51c794ee8235"
+      },
+      {
+        "sequence": 13,
+        "product": "idle_fail_true_run-13.itf.json",
+        "rows": 7,
+        "historicalSha256": "c9da29f60013ac319da8063b11482a4ab9a2be13940d62d5f3fdf22865918474"
+      },
+      {
+        "sequence": 14,
+        "product": "idle_warn_false_run-14.itf.json",
+        "rows": 6,
+        "historicalSha256": "0fb76140fd9c723a8ca8f627f17a7124c3f956d7e19395bd63bd2068a31ec4ac"
+      },
+      {
+        "sequence": 15,
+        "product": "idle_warn_true_run-15.itf.json",
+        "rows": 6,
+        "historicalSha256": "b83a32bacdc0c2580091703eb19e1741e6a40020643782475d586e790e462751"
+      },
+      {
+        "sequence": 16,
+        "product": "idle_askdirector_false_run-16.itf.json",
+        "rows": 7,
+        "historicalSha256": "2aee849fb33ba6357aceccbf1f9d16c970c3d37724cc42f58859d17754af8f61"
+      },
+      {
+        "sequence": 17,
+        "product": "idle_askdirector_true_run-17.itf.json",
+        "rows": 7,
+        "historicalSha256": "6684423655d5c50b47fab0d6a20266adc2dc38c2d51ae496d54531f703ea6e93"
+      },
+      {
+        "sequence": 18,
+        "product": "hard_fail_false_run-18.itf.json",
+        "rows": 7,
+        "historicalSha256": "037713e9758a130f62394ad5a9432dd4af38e440edbaeb100f7223edbc88551a"
+      },
+      {
+        "sequence": 19,
+        "product": "hard_fail_true_run-19.itf.json",
+        "rows": 7,
+        "historicalSha256": "2bc284cae3c5f1cb671ea85df2ac3cab50a542c04c9a74e969deca44dbb64481"
+      },
+      {
+        "sequence": 20,
+        "product": "hard_warn_false_run-20.itf.json",
+        "rows": 7,
+        "historicalSha256": "c453c48b68d39a135951da816c7dee8994067a62efdf4f876033e57514c17d34"
+      },
+      {
+        "sequence": 21,
+        "product": "hard_warn_true_run-21.itf.json",
+        "rows": 7,
+        "historicalSha256": "10e5ea8f4f50185ce4992f8819de7235ea9c0e215d384bc09f556259d9231255"
+      },
+      {
+        "sequence": 22,
+        "product": "hard_askdirector_false_run-22.itf.json",
+        "rows": 7,
+        "historicalSha256": "42c6652dafbc2a12a840cfeb27314e6f6f4e2a751963316566ae3f48c56dabd8"
+      },
+      {
+        "sequence": 23,
+        "product": "hard_askdirector_true_run-23.itf.json",
+        "rows": 7,
+        "historicalSha256": "555bf4f21ae8759d5bb3e7e45c9a9d9aeb83f353557903f2d2a399ff0f071378"
+      },
+      {
+        "sequence": 24,
+        "product": "report_run-24.itf.json",
+        "rows": 7,
+        "historicalSha256": "e85d6ad9f13e90be000d51a428947df26f514749463631b1bb9a9cdcda00fe35"
+      },
+      {
+        "sequence": 25,
+        "product": "checkpoint_before_delivery_run-25.itf.json",
+        "rows": 8,
+        "historicalSha256": "4acca7b2824214f4f3685baa21c0ac03e1a3dd60b6b6602f702c4871b6581bdf"
+      },
+      {
+        "sequence": 26,
+        "product": "stop_before_delivery_run-26.itf.json",
+        "rows": 6,
+        "historicalSha256": "bf5995dd0b0b798f4aa457ec05d453444d44f4e98a275952ec33ddbef140c7d3"
+      },
+      {
+        "sequence": 27,
+        "product": "report_before_stop_run-27.itf.json",
+        "rows": 7,
+        "historicalSha256": "8b5e52b34e97d8bb4dbc29c2b696d44ddcb32917426bbadfc78d46cbe731391e"
+      },
+      {
+        "sequence": 28,
+        "product": "cut_run-28.itf.json",
+        "rows": 10,
+        "historicalSha256": "13b1d71fc11764b7203bbf177c29e631214d1d48aca380004889a34201fd2ef3"
+      },
+      {
+        "sequence": 29,
+        "product": "cancel_run-29.itf.json",
+        "rows": 9,
+        "historicalSha256": "92a9036775b279201d37402f764f6f8117e0aa3e3f1cbc1f728e9a7802060be6"
+      },
+      {
+        "sequence": 30,
+        "product": "cancel_before_stop_run-30.itf.json",
+        "rows": 8,
+        "historicalSha256": "2a664bb5840b96292be25f63ca6a907fa7223fca11a4ffed170323d9809562a4"
+      },
+      {
+        "sequence": 31,
+        "product": "loss_before_progress_run-31.itf.json",
+        "rows": 7,
+        "historicalSha256": "b6b9d82e9b3307a633158f3ff079f6864c5de8e2abd392fc843ee1e9f62e3e9c"
+      },
+      {
+        "sequence": 32,
+        "product": "warn_progress_run-32.itf.json",
+        "rows": 6,
+        "historicalSha256": "6def570b1bc262e01b319cee42acc39ea23a1b29d9b8c5f0b2c9205a3dcf8361"
+      },
+      {
+        "sequence": 33,
+        "product": "owner_loss_run-33.itf.json",
+        "rows": 11,
+        "historicalSha256": "fed6e7ebf39d3cc37352034d6b45a4667f299ce9dcbbd5e37aaa2c8bf42a2be3"
+      }
+    ],
+    "appended": [
+      {
+        "sequence": 34,
+        "product": "queued_refresh_run-34.itf.json",
+        "rows": 8
+      },
+      {
+        "sequence": 35,
+        "product": "renewed_equal_run-35.itf.json",
+        "rows": 6
+      },
+      {
+        "sequence": 36,
+        "product": "delivery_refresh_run-36.itf.json",
+        "rows": 6
+      },
+      {
+        "sequence": 37,
+        "product": "poll_skip_run-37.itf.json",
+        "rows": 8
+      },
+      {
+        "sequence": 38,
+        "product": "poll_due_run-38.itf.json",
+        "rows": 8
+      },
+      {
+        "sequence": 39,
+        "product": "tick_poll_due_run-39.itf.json",
+        "rows": 8
+      },
+      {
+        "sequence": 40,
+        "product": "poll_expired_run-40.itf.json",
+        "rows": 8
+      },
+      {
+        "sequence": 41,
+        "product": "forced_expired_run-41.itf.json",
+        "rows": 7
+      },
+      {
+        "sequence": 42,
+        "product": "selector_signal_run-42.itf.json",
+        "rows": 5
+      },
+      {
+        "sequence": 43,
+        "product": "selector_heartbeat_run-43.itf.json",
+        "rows": 6
+      },
+      {
+        "sequence": 44,
+        "product": "smaller_stored_run-44.itf.json",
+        "rows": 8
+      },
+      {
+        "sequence": 45,
+        "product": "hard_unknown_run-45.itf.json",
+        "rows": 8
+      },
+      {
+        "sequence": 46,
+        "product": "unmonitored_idle_run-46.itf.json",
+        "rows": 6
+      },
+      {
+        "sequence": 47,
+        "product": "stopped_late_run-47.itf.json",
+        "rows": 7
+      },
+      {
+        "sequence": 48,
+        "product": "late_precedence_run-48.itf.json",
+        "rows": 9
+      },
+      {
+        "sequence": 49,
+        "product": "queued_recovery_run-49.itf.json",
+        "rows": 5
+      },
+      {
+        "sequence": 50,
+        "product": "latched_recovery_run-50.itf.json",
+        "rows": 7
+      },
+      {
+        "sequence": 51,
+        "product": "present_prefix_run-51.itf.json",
+        "rows": 7
+      },
+      {
+        "sequence": 52,
+        "product": "stopped_fence_run-52.itf.json",
+        "rows": 10
+      },
+      {
+        "sequence": 53,
+        "product": "absent_fence_run-53.itf.json",
+        "rows": 9
+      },
+      {
+        "sequence": 54,
+        "product": "absent_empty_recovery_run-54.itf.json",
+        "rows": 7
+      }
+    ],
+    "totalProducts": 55,
+    "totalRows": 403
+  },
+  "discovery": {
+    "inventory": "direct review of ordered products, lengths, baseline digests and unresolved input recovery",
+    "archives": "original-schema negative reproduction only, copy to isolated historical replay input by exact digest",
+    "positiveRegressionProducts": []
+  }
+}

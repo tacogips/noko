@@ -1,7 +1,0 @@
-{
-  "/steps/1/events/0": {
-    "digest": "sha256:9b3180d18f09d1436251e92e8f53bd71542298e2bbf1ae7a88acbb59838bc300",
-    "name": "synthetic-package",
-    "version": "0.1.0"
-  }
-}

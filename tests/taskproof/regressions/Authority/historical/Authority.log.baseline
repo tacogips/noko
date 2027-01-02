@@ -1,0 +1,3 @@
+taskproof Authority directed expected_seed=12345 traces=25 rows=228
+/Volumes/NVME 4TB/builds/raven/noko-56eb72958994863e/native-proofs/task-Authority2.T3XwAfyx/sim/run-113.itf.json row 10 field reply.disposition expected Observed actual Refused
+taskproof Authority path="/Volumes/NVME 4TB/builds/raven/noko-56eb72958994863e/native-proofs/task-Authority2.T3XwAfyx/sim/run-113.itf.json" expected_seed=12345 replay failed

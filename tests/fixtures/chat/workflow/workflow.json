@@ -1,1 +1,0 @@
-{"id":"chat-test","nodes":[{"id":"reply","kind":"plugin","pluginId":"noko/chat-reply-worker","version":"1","config":{"textTemplate":"Synthetic reply"}}],"steps":[{"id":"reply","nodeId":"reply"}]}

@@ -1,7 +1,0 @@
-id = 'synthetic-package'
-name = 'Synthetic parity package'
-version = '1.0.0'
-
-[[commands]]
-name = 'synthetic-addon'
-executable = 'bin/synthetic-addon'

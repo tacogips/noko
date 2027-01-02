@@ -1,0 +1,8 @@
+
+  history
+    ok physical_preimage passed 1 test(s)
+    ok physical_prefix passed 1 test(s)
+    ok serial_preimage passed 1 test(s)
+    ok serial_prefix passed 1 test(s)
+
+  4 passing (417ms)

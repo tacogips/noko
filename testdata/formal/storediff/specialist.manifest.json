@@ -1,7 +1,0 @@
-{
-  "coverage": "task claim, reopen and transition; lease takeover, renewal, release; dispatch launch phases; outbox selection, begin, failure, fence, reconciliation and completion",
-  "incomplete": true,
-  "sequences": 5,
-  "sha256": "217d8095675a84ec4feb032e69faa600a87bfe4cbced20b6a75f7cc868398809",
-  "store": "specialist"
-}

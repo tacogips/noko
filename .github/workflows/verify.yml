@@ -1,0 +1,20 @@
+name: Odin verification
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+      - uses: jdx/mise-action@v3
+      - run: mise run build:cli
+      - run: mise exec -- bin/raven veil install
+        env:
+          RAVEN_VEIL_HOME: ${{ runner.temp }}/raven-veil
+      - run: mise run test
+        env:
+          RAVEN_VEIL_HOME: ${{ runner.temp }}/raven-veil

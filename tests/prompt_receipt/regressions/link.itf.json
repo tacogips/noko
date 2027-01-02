@@ -1,0 +1,5 @@
+{"#meta":{"source":"odin/runhost/prompt_receipt.qnt","run":"link_run"},"vars":["cur","inp","status"],"states":[
+{"#meta":{"index":0},"cur":{"kind":0,"tight":0,"rev":5,"slot":1,"phase":0,"attempt":2,"parent":0,"successor":0,"terminal":0,"launches":0,"charged":0,"limit":4,"engine":1,"started":0,"fenced":0,"sent":0,"blocked":0,"moved":0,"stored":1,"sealed":1,"keyed":1},"inp":{"op":"init","attempt":0,"kind":0,"tight":0},"status":"Created"},
+{"#meta":{"index":1},"cur":{"kind":0,"tight":0,"rev":6,"slot":2,"phase":0,"attempt":2,"parent":0,"successor":0,"terminal":0,"launches":0,"charged":0,"limit":4,"engine":2,"started":0,"fenced":0,"sent":0,"blocked":0,"moved":1,"stored":1,"sealed":1,"keyed":1},"inp":{"op":"dispatch","attempt":2,"kind":0,"tight":0},"status":"Prepared"},
+{"#meta":{"index":2},"cur":{"kind":0,"tight":0,"rev":6,"slot":2,"phase":0,"attempt":2,"parent":0,"successor":0,"terminal":0,"launches":0,"charged":0,"limit":4,"engine":2,"started":0,"fenced":1,"sent":0,"blocked":0,"moved":0,"stored":1,"sealed":1,"keyed":1},"inp":{"op":"forge","attempt":2,"kind":0,"tight":0},"status":"Refused"}
+]}

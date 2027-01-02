@@ -1,7 +1,0 @@
-id = 'trustb-fixture'
-name = 'Trust B fixture'
-version = '1.0.0'
-[[commands]]
-name = 'trustb-read'
-executable = 'bin/read'
-flags = []

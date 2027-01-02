@@ -1,5 +1,0 @@
-[profiles.invalid]
-runtime = 'docker'
-image = 'fixture:latest'
-runnerPath = '/usr/bin/docker'
-cgroupManager = 'cgroupfs'

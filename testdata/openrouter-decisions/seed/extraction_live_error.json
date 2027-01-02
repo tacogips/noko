@@ -1,6 +1,0 @@
-{
-  "error": {
-    "message": "[{code: invalid_value, values:[text,number,date], path:[fields,items,items]}]",
-    "code": 400
-  }
-}

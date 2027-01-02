@@ -1,0 +1,124 @@
+# noko service
+
+Discover the services and connector effects of this build and issue short access keys for managed loopback hosts.
+
+## Commands
+
+```text
+noko service --help --effects
+noko service discover [--root DIR] --profile inspect|reader [--scope discover|read ...] [--id ID] [--executable-only]
+noko service effects --profile inspect|reader [--scope discover|read ...] [--id ID]
+noko service serve --once --root DIR --profile inspect|reader
+noko service serve --once --root DIR --profile inspect|reader --effects
+noko service key issue --keys DIR --instance I --generation G --scope S ... --ttl T --out FILE
+noko service key inspect --keys DIR --id ID
+noko service key revoke --keys DIR --id ID
+noko service key list --keys DIR
+```
+
+## Examples
+
+```sh
+noko service discover --profile reader
+noko service effects --profile inspect --id web.rest_write
+noko service effects --profile reader --scope discover --id web.fetch
+noko service key inspect --keys "$KEYS" --id "$ID"
+noko service key list --keys "$KEYS"
+```
+
+## Notes
+
+`effects` compares shipped CLI routes. It returns one JSON object with rows in ID order.
+`inspect` lists public Web descriptions and deferred marketing status. `reader` also lists
+the document and PDF routes. Repeated `--scope` options narrow visibility. A list containing
+only `read` returns no rows because visibility requires `discover`. An exact hidden ID is
+refused as denied. An absent ID is refused as unknown.
+
+Each row lists the CLI forms, inputs, outputs, effects, required grants, platform, bounds and
+any local persistence. `routeSupported` describes a shipped route on this platform.
+`serviceInvocation` is always false. Reading a description never lends a private directory,
+authorizes public network access, signs in, approves a mutation or permits model input.
+For example `web.rest_write` displays POST, PUT and PATCH as separate operations and reports
+`separate_approval_required` for each.
+
+On Darwin, `serve --effects` checks that the absolute root is user-owned and group and
+other users lack write access. It serves the same comparison to one authenticated IPv4 loopback request. This mode needs no service
+index or installed connector. Pass 64 fresh lowercase hex digits and a newline on stdin,
+then close stdin. Keep the bearer private. POST JSON to the announced URL with the exact
+Host, the same HTTP Origin if supplied, and the bearer in the Authorization header.
+The listener lasts five seconds. The only query root in this mode is `connectorEffects`.
+A request body can contain
+`{"query":"{connectorEffects(id:\"web.rest_write\"){rows{id operations{id effect reason}}}}"}`.
+The original `serve` syntax uses `serviceManifest`.
+
+`key issue` writes a secret token to FILE: keep it private and never print it. `revoke` is final.
+`key list` reads a private initialized DIR and returns a JSON array of up to 4096 grants sorted by public ID.
+It reports pending, active, expired and revoked records without tokens or digests. It records the observed time in DIR.
+The reported state describes the record. Serving still requires a current grant.
+
+See `noko service key --help`. Exit 0 success, 1 refused or failed, 2 usage.
+
+## Run a shared service child on macOS
+
+```sh
+noko service child inspect --root "$ROOT" --profile reader --id shared/command/list
+noko service child invoke --root "$ROOT" --profile reader --id shared/command/list \
+  --selection "$SELECTION" --authorize-read
+```
+
+`inspect` reads the catalog. Use the selection from a response with
+`"available":true`. The selection binds the profile, directory identity,
+parents, catalog revision and exact approved helper bytes. Invoke requires
+the reader ceiling and explicit read authorization on every call. Use
+`noko service child --help` for syntax. The service catalog continues to
+advertise external rows as declarations, including this child.
+
+Use a trusted native `noko-service-list` for your Mac's architecture. See
+the [service child operations guide](../../../docs/operations/service-child.md)
+for the maintainer build and Darwin host qualification procedures.
+
+Obtain the expected SHA-256 from the trusted distribution or separately
+review and verify the build. Verify the executable against that digest
+before copying the exact bytes to `bin/list` in the shared package.
+Provision the expected digest as 64 lowercase hex characters and one
+newline in `$HOME/.noko/service/list.sha256` with mode 0600. The file
+must be regular, have one link and belong to the local owner. Keep
+`$HOME/.noko` and its `service` directory owner-only, with no symlinks
+in the path. Keep the authoring root disjoint from the private service
+directory. A missing approval disables execution.
+
+Serialize replacement or withdrawal with an exclusive BSD `flock(2)` on
+the open `$HOME/.noko/service` directory. Keep that directory inode in
+place. While holding the lock, replace the digest by renaming a new
+mode-0600 file over it, or withdraw approval by removing the digest file.
+This lock orders changes against final launch admission. A helper admitted
+before withdrawal can finish. Catalog pins alone establish catalog
+identity. To switch helpers, update the child's pin and each affected
+package ancestor's pin, install the independently verified digest under
+the lock, then inspect again. The mutable local parent's origin changes
+with the child as well.
+
+Both roots must directly reference the shared package's version 1.0.0
+command `list`. Its contract is `list_request` to `list_result`, with
+scope `read`, fixed argument `--fixed`, a 120-second timeout and one
+repeatable valueless `verbose` flag descriptor. Invocation sends no optional
+flags and gives the helper EOF on stdin. Seatbelt confines the private
+copy to its fixed read operation.
+
+Invocation requires native arm64 on macOS build `26A425` and an
+independently verified helper digest. Other hosts can inspect the binding.
+The helper reads its compiled operation names. Seatbelt lets dyld open the
+literal root directory for relative reads and denies directory enumeration.
+Each descendant still requires its own authorization.
+
+A successful receipt includes the selection, both parent origins, the
+child and entry digests, the handler version and the checked result.
+`result_sha256` hashes the compact JSON result object, without a trailing
+newline. Save the receipt if you need it later. The result has at most 64
+distinct sorted ASCII operation names. `stale_selection` means the
+binding changed. Inspect again after checking the catalog. `denied` means
+read authorization or owner approval is missing or invalid.
+`unavailable` means this platform or row lacks the binding. `unknown`
+means the CLI could not establish a successful result after a possible
+start. There is no automatic retry. `cleanup` reports a failure releasing
+the private staging material.

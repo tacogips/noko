@@ -1,0 +1,395 @@
+legacy_id	gate
+cli:ask	turn
+cli:ask cancel	turn
+cli:ask confirm	turn
+cli:ask dismiss	turn
+cli:ask list	turn
+cli:ask remove	turn
+cli:ask show	turn
+cli:ask tool-server	turn
+cli:bot create	topic
+cli:bot list	topic
+cli:bot remove	topic
+cli:bot show	topic
+cli:bot update	topic
+cli:gql	service
+cli:graphql note-document	service
+cli:kaiba instance add	knowledge
+cli:kaiba instance list	knowledge
+cli:kaiba instance remove	knowledge
+cli:kaiba instance set-default	knowledge
+cli:kaiba instance show	knowledge
+cli:kaiba instance test	knowledge
+cli:kaiba instance update	knowledge
+cli:remote add	remote
+cli:remote list	remote
+cli:remote remove	remote
+cli:remote show	remote
+cli:remote use	remote
+cli:rrun	worker
+cli:serve pairing list	remote
+cli:serve pairing mint	remote
+cli:serve pairing revoke	remote
+cli:worker	worker
+cli:worker status	worker
+cli:gateway list	connector
+cli:bot activity	activity
+cli:bot answer	activity
+cli:bot feedback	schedule
+cli:bot job list	schedule
+cli:bot job run	schedule
+cli:bot memory diff	memory
+cli:bot memory edit	memory
+cli:bot memory export	memory
+cli:bot memory history	memory
+cli:bot memory show	memory
+cli:bot memory undo	memory
+cli:bot move	topic
+cli:bot pause	topic
+cli:bot pin	topic
+cli:bot resume	topic
+cli:bot settle	topic
+cli:bot snooze	topic
+cli:bot suggestion accept	schedule
+cli:bot suggestion dismiss	schedule
+cli:bot suggestion list	schedule
+cli:bot unpin	topic
+cli:bot unsettle	topic
+cli:bot unsnooze	topic
+subsystem:CRielaPrivateWorker	worker
+subsystem:CRielaPublicWeb	connector
+subsystem:CRielaSQLite3	storage
+subsystem:CRielaXML2	storage
+subsystem:RielaKaibaAddons	knowledge
+subsystem:RielaKaibaSupport	knowledge
+binary:noko-google-marketing-reader	connector
+vemna-feature:cli-1.md:C14. Distributed worker command (`riela worker`)	worker
+vemna-feature:cli-3.md:Cross-cutting risks	evidence
+vemna-feature:cli-3.md:Group A Go notes	evidence
+vemna-feature:cli-3.md:Group A excluded items	evidence
+vemna-feature:cli-3.md:Group A external dependencies	evidence
+vemna-feature:cli-3.md:Group A internal dependencies	evidence
+vemna-feature:cli-3.md:Group A tests	evidence
+vemna-feature:cli-3.md:Group B Go notes	evidence
+vemna-feature:cli-3.md:Group B excluded items	evidence
+vemna-feature:cli-3.md:Group B external dependencies	evidence
+vemna-feature:cli-3.md:Group B internal dependencies	evidence
+vemna-feature:cli-3.md:Group B tests	evidence
+vemna-feature:cli-3.md:Group D Go notes	evidence
+vemna-feature:cli-3.md:Group D excluded items	evidence
+vemna-feature:cli-3.md:Group D external dependencies	evidence
+vemna-feature:cli-3.md:Group D internal dependencies	evidence
+vemna-feature:cli-3.md:Group D tests	evidence
+vemna-feature:cli-3.md:Group E Go notes	evidence
+vemna-feature:cli-3.md:Group E excluded items	evidence
+vemna-feature:cli-3.md:Group E external dependencies	evidence
+vemna-feature:cli-3.md:Group E internal dependencies	evidence
+vemna-feature:cli-3.md:Group E tests	evidence
+vemna-feature:cli-3.md:Group K excluded items	evidence
+vemna-feature:cli-3.md:Group K external dependencies	evidence
+vemna-feature:cli-3.md:Group K internal dependencies	evidence
+vemna-feature:cli-3.md:Group K tests	evidence
+vemna-feature:cli-3.md:Group P excluded items	evidence
+vemna-feature:cli-3.md:Group P external dependencies	evidence
+vemna-feature:cli-3.md:Group P internal dependencies	evidence
+vemna-feature:cli-3.md:Group P tests	evidence
+vemna-feature:cli-3.md:Group S Go notes	evidence
+vemna-feature:cli-3.md:Group S excluded items	evidence
+vemna-feature:cli-3.md:Group S external dependencies	evidence
+vemna-feature:cli-3.md:Group S internal dependencies	evidence
+vemna-feature:cli-3.md:Group S tests	evidence
+vemna-feature:cli-3.md:Porting order	evidence
+vemna-feature:cli-3.md:Proposed packages	evidence
+vemna-feature:cli-4.md:Part A - task handover, retention, TTS, voice, worker JSONL, entry point	workflow
+vemna-feature:cli-4.md:Part B - workflow catalog, definition store CLI, GraphQL providers, history persistence, directory transactions	workflow
+vemna-feature:cli-4.md:Part C - package manager, registry commands, history sidecars, improvement digest	workflow
+vemna-feature:cli-4.md:Part D - resolution, workflow run, validate/inspect, versions, self-improve	workflow
+vemna-feature:cli-4.md:Part E - web/X/YouTube collection engines, X gateway support, web workflow handlers	connector
+vemna-feature:cli-1.md:C37. Kaiba integration (OUT OF SCOPE - do not port)	knowledge
+vemna-feature:cli-2.md:C2. Kaiba native bridge (EXCLUDED)	knowledge
+vemna-feature:cli-3.md:E7. Kaiba handover sink (NOT ported)	knowledge
+vemna-feature:runtime-libs.md:S3: CRielaSQLite3 system-library shim (not ported)	storage
+vemna-feature:services.md:Component: CRielaXML2 (libxml2 module map) - dropped	storage
+vemna-feature:services.md:Component: Kaiba modules (out of scope, reference only)	knowledge
+vemna-feature:README.md:Inventory file format	evidence
+vemna-feature:README.md:Port scope (from the project owner)	evidence
+vemna-feature:agent-gateway.md:18. Documentation and project meta (not ported as code)	evidence
+vemna-feature:agent-gateway.md:Risks and hard parts	evidence
+vemna-feature:agent-gateway.md:Surprises found while reading	evidence
+vemna-feature:runtime-libs.md:Risks and hard parts: RielaSQLite, RielaMemory, RielaJavaScript, RielaVersion	storage
+vemna-feature:services.md:Excluded touchpoints (Adapters, Hook, Observability, Add-ons, Events)	service
+vemna-feature:services.md:Excluded touchpoints (GraphQL)	service
+vemna-feature:services.md:Excluded touchpoints (Server/Viewer)	service
+vemna-feature:services.md:External dependencies (Adapters, Hook, Observability, Add-ons, Events)	service
+vemna-feature:services.md:External dependencies (GraphQL)	service
+vemna-feature:services.md:External dependencies (Server/Viewer)	service
+vemna-feature:services.md:Go mapping notes (Adapters, Hook, Observability, Add-ons, Events)	service
+vemna-feature:services.md:Go mapping notes (GraphQL)	service
+vemna-feature:services.md:Go mapping notes (Server/Viewer)	service
+vemna-feature:services.md:Internal dependencies (Adapters, Hook, Observability, Add-ons, Events)	service
+vemna-feature:services.md:Internal dependencies (GraphQL)	service
+vemna-feature:services.md:Internal dependencies (Server/Viewer)	service
+vemna-feature:agent-gateway.md:Pinned revision versus sibling checkout	evidence
+vemna-feature:core-b.md:Detail: risks for components 18-25	evidence
+vemna-feature:core-b.md:Detail: risks for components 2-6	evidence
+vemna-feature:core-b.md:Detail: risks for components 7-11	evidence
+vemna-feature:core-b.md:20. Swift deletion / packaging readiness (TypeScript-to-Swift migration bookkeeping)	evidence
+vemna-feature:core-b.md:Detail: persistence, definition store, history coding (components 2-6)	storage
+vemna-feature:core-b.md:Detail: surface catalog, events, diagnostics, registry models (components 18-25)	service
+vemna-feature:core-b.md:Detail: workflow model and validation (components 7-11)	workflow
+vemna-feature:runtime-libs.md:Package overview and order for the whole slice	evidence
+vemna-feature:core-b.md:Detail: components 18-25	evidence
+vemna-feature:core-b.md:Detail: components 2-6	evidence
+vemna-feature:core-b.md:Detail: components 7-11	evidence
+vemna-feature:runtime-libs.md:SQLite access: current state and Go driver choice	storage
+vemna-feature:agent-gateway.md:15. Tests (`Tests`)	provider
+vemna-feature:services.md:Tests (Adapters, Hook, Observability, Add-ons, Events)	service
+vemna-feature:services.md:Tests (GraphQL)	service
+vemna-feature:services.md:Tests (Server/Viewer)	service
+vemna-feature:core-b.md:Tauri / desktop app references (components 18-25)	shell
+vemna-feature:runtime-libs.md:M7: RielaMemory package tests	memory
+vemna-feature:runtime-libs.md:M0: RielaMemory package manifest and system-library shims	memory
+vemna-feature:runtime-libs.md:RielaSQLite, RielaMemory, RielaJavaScript, RielaVersion	storage
+vemna-feature:runtime-libs.md:RielaWork	workflow
+vemna-feature:runtime-libs.md:RielaWorkflowRegistry	workflow
+vemna-feature:app-web.md:A3. Desktop window host (parent side of the Tauri bridge)	shell
+vemna-feature:app-web.md:A7. Assistant (in-app agent chat)	turn
+vemna-feature:app-web.md:A8. Distributed worker controller host	worker
+vemna-feature:app-web.md:A9. Legacy native AppKit windows (unreachable in production)	shell
+vemna-feature:app-web.md:C. Tauri shell (`web/src-tauri`, crate `riela-desktop` 0.1.0, Tauri v2)	shell
+vemna-feature:app-web.md:D. Web UI (`web/`)	shell
+vemna-feature:app-web.md:T1. Process entry, stdio bridge, window control	shell
+vemna-feature:app-web.md:T2. Remote server proxy	remote
+vemna-feature:app-web.md:T3. Passkey login launcher	remote
+vemna-feature:app-web.md:T4. Startup window fitting	shell
+vemna-feature:app-web.md:T5. Tauri configuration, capabilities, bundling	shell
+vemna-feature:delta-53f3a229.md:2.5 Pairing and remotes	remote
+vemna-feature:delta-53f3a229.md:2.6 Ask Riela (runtime-grounded chat with confirmed actions and workflow authoring)	turn
+vemna-feature:delta-53f3a229.md:2.7 Workflow-editor generation chat removed	turn
+vemna-feature:delta-53f3a229.md:3.2 Ask Riela: RielaCore/Ask (10 files), RielaCLI/Ask (32 files), RielaAdapters additions (3 files)	turn
+vemna-feature:delta-53f3a229.md:Ask GraphQL executor, contracts and descriptors	turn
+vemna-feature:delta-53f3a229.md:Ask MCP stdio tool server (`riela ask tool-server`)	turn
+vemna-feature:delta-53f3a229.md:Ask Riela (core, CLI engine, adapters)	turn
+vemna-feature:delta-53f3a229.md:Ask SQLite store (extension of `BotStore`)	turn
+vemna-feature:delta-53f3a229.md:Ask actions: proposal validation, confirm/dismiss, mutation surface, workflow apply	turn
+vemna-feature:delta-53f3a229.md:Ask domain model, limits, tool descriptors, rounds protocol, citations (RielaCore)	turn
+vemna-feature:delta-53f3a229.md:Ask panel	turn
+vemna-feature:delta-53f3a229.md:Ask slice	turn
+vemna-feature:delta-53f3a229.md:Ask tools: executor, read surface, redaction, retain key	turn
+vemna-feature:delta-53f3a229.md:Ask turn engine (host, service, runtime, execution, policy, prompt)	turn
+vemna-feature:delta-53f3a229.md:Bot activity GraphQL contracts (long-poll page, permission answers)	activity
+vemna-feature:delta-53f3a229.md:Bot jobs and suggestions GraphQL contracts	schedule
+vemna-feature:delta-53f3a229.md:Bot memory GraphQL contracts	memory
+vemna-feature:delta-53f3a229.md:Bot records, session links and the bot store (schema generation 13)	topic
+vemna-feature:delta-53f3a229.md:Bots view	topic
+vemna-feature:delta-53f3a229.md:BotsService (local application service behind CLI and GraphQL)	topic
+vemna-feature:delta-53f3a229.md:CLI bot command family (`riela bot ...`)	topic
+vemna-feature:delta-53f3a229.md:GraphQLSelectionBuilder (schema-driven full-selection document builder)	service
+vemna-feature:delta-53f3a229.md:Long-poll activity model	activity
+vemna-feature:delta-53f3a229.md:Markdown component	shell
+vemna-feature:delta-53f3a229.md:Models view	provider
+vemna-feature:delta-53f3a229.md:Pairing and remotes GraphQL contracts	remote
+vemna-feature:delta-53f3a229.md:Pairing service and `serve pairing` CLI	remote
+vemna-feature:delta-53f3a229.md:Remote forwarding provider and routing glue for bots GraphQL	remote
+vemna-feature:delta-53f3a229.md:Remote registry (client credential store)	remote
+vemna-feature:delta-53f3a229.md:Remote switcher	remote
+vemna-feature:delta-53f3a229.md:Remote transport, pairing client, remote GraphQL client	remote
+vemna-feature:delta-53f3a229.md:Routes and shell	shell
+vemna-feature:delta-53f3a229.md:Run view changes	shell
+vemna-feature:delta-53f3a229.md:Server pairing primitives (address validation, redeem route, identity, audit, scope policy)	remote
+vemna-feature:delta-53f3a229.md:Shared GraphQL helper (new)	service
+vemna-feature:delta-53f3a229.md:The optional `remote` argument	remote
+vemna-feature:delta-53f3a229.md:Workflow editor changes	workflow
+vemna-feature:delta-53f3a229.md:`riela ask` CLI, GraphQL provider glue, remote provider	turn
+vemna-feature:delta-53f3a229.md:`riela remote` CLI and remote registry GraphQL resolvers	remote
+vemna-feature:delta-53f3a229.md:docs/ask.md (159 lines, added)	turn
+vemna-feature:delta-53f3a229.md:examples/ask-run-status (7 files, added)	turn
+vemna-feature:app-web.md:A10. Kaiba touchpoints inside RielaApp (excluded)	knowledge
+vemna-feature:app-web.md:S10. Kaiba support (excluded)	knowledge
+vemna-feature:app-web.md:F. Design docs (constraints and status)	evidence
+vemna-feature:app-web.md:Open questions for the project owner	evidence
+vemna-feature:app-web.md:Porting order	evidence
+vemna-feature:app-web.md:Proposed packages	evidence
+vemna-feature:app-web.md:Recommended shape of the Wails app	shell
+vemna-feature:app-web.md:Risks and hard parts	evidence
+vemna-feature:delta-53f3a229.md:10.1 Impact table	evidence
+vemna-feature:delta-53f3a229.md:10.2 Plan files to amend or add	evidence
+vemna-feature:delta-53f3a229.md:10.3 Suggested order for the delta work	evidence
+vemna-feature:delta-53f3a229.md:10.4 Notes for port plans, by slice	evidence
+vemna-feature:delta-53f3a229.md:11.4 Coverage check against the existing inventories	evidence
+vemna-feature:delta-53f3a229.md:5.1 Deleted source files	evidence
+vemna-feature:delta-53f3a229.md:5.2 Deleted test and web files	evidence
+vemna-feature:delta-53f3a229.md:5.3 Declarations that moved without a file rename	evidence
+vemna-feature:delta-53f3a229.md:5.4 Removed surface without a file deletion	evidence
+vemna-feature:delta-53f3a229.md:Root field totals	evidence
+vemna-feature:delta-53f3a229.md:Web test and tooling totals	evidence
+vemna-feature:delta-53f3a229.md:design-docs additions	evidence
+vemna-feature:delta-53f3a229.md:impl-plans additions	evidence
+vemna-feature:delta-53f3a229.md:4.1 RielaCore (18 files)	evidence
+vemna-feature:delta-53f3a229.md:4.2 RielaAdapters (2 files)	evidence
+vemna-feature:delta-53f3a229.md:4.3 RielaCLI (30 files)	evidence
+vemna-feature:delta-53f3a229.md:4.4 RielaGraphQL (9 files)	service
+vemna-feature:delta-53f3a229.md:4.5 RielaServer (1 file)	service
+vemna-feature:delta-53f3a229.md:4.6 RielaWorkflowRegistry (4 files)	workflow
+vemna-feature:delta-53f3a229.md:4.7 RielaApp and RielaAppSupport (8 files)	shell
+vemna-feature:delta-53f3a229.md:4.8 Package manifest (2 files)	evidence
+vemna-feature:infra.md:Layout	evidence
+vemna-feature:infra.md:Products	evidence
+vemna-feature:infra.md:Targets	evidence
+vemna-feature:delta-53f3a229.md:3.1 RielaCore: bots, activity, board, jobs, memory, model catalog, surface catalog rows (34 files)	topic
+vemna-feature:delta-53f3a229.md:3.3 RielaCLI: bot commands, BotsService, GraphQL provider, jobs, run-time glue (23 files)	topic
+vemna-feature:delta-53f3a229.md:3.4 RielaCLI and RielaServer: model/provider catalog, pairing, remotes (14 + 5 files)	provider
+vemna-feature:delta-53f3a229.md:3.5 RielaGraphQL: bots, ask, schema generator (18 files)	service
+vemna-feature:delta-53f3a229.md:README.md (+40/-13)	evidence
+vemna-feature:delta-53f3a229.md:RielaAdaptersTests	evidence
+vemna-feature:delta-53f3a229.md:RielaAppSupportTests	shell
+vemna-feature:delta-53f3a229.md:RielaCLITests	evidence
+vemna-feature:delta-53f3a229.md:RielaCoreTests	evidence
+vemna-feature:delta-53f3a229.md:RielaGraphQLTests	service
+vemna-feature:delta-53f3a229.md:RielaServerTests	service
+vemna-feature:delta-53f3a229.md:docs/bots.md (219 lines, added)	topic
+vemna-feature:delta-53f3a229.md:examples/README.md (+3/-0)	evidence
+vemna-feature:delta-agy.md:Effect on vemna	evidence
+vemna-feature:delta-53f3a229.md:Golden-vector candidates for the Go port (collected)	evidence
+vemna-feature:delta-53f3a229.md:Tests/RielaCLITests/RielaExampleCatalog.swift expectations	evidence
+vemna-feature:delta-53f3a229.md:2.9 Consolidated surface delta, by slice	evidence
+vemna-feature:infra.md:External dependencies and pins (`Package.resolved`)	evidence
+vemna-feature:infra.md:`design-docs/specs/` by subsystem	evidence
+vemna-feature:infra.md:`docs/` (user guides)	evidence
+vemna-feature:infra.md:Excluded command family	evidence
+vemna-feature:delta-53f3a229.md:Files on disk, env vars, SQLite, CLI, MCP/ACP	evidence
+vemna-feature:delta-53f3a229.md:Web, tests and examples slice	evidence
+vemna-feature:delta-53f3a229.md:Catalog, pairing and remotes slice	remote
+vemna-feature:delta-53f3a229.md:GraphQL, registry and app host slice	service
+vemna-feature:delta-53f3a229.md:RielaCLI bots slice	topic
+vemna-feature:delta-53f3a229.md:RielaCore bots slice	topic
+vemna-feature:infra.md:Test strategy: reuse riela assets as cross-implementation conformance fixtures	evidence
+vemna-feature:infra.md:Router subcommands (28): gateway	connector
+vemna-feature:infra.md:Router subcommands (28): kaiba	knowledge
+vemna-feature:infra.md:Router subcommands (28): pre-router worker	worker
+vemna-feature:delta-53f3a229.md:New Query fields (16): bots	topic
+vemna-feature:delta-53f3a229.md:New Query fields (16): bot	topic
+vemna-feature:delta-53f3a229.md:New Query fields (16): botActivity	activity
+vemna-feature:delta-53f3a229.md:New Query fields (16): botMemory	memory
+vemna-feature:delta-53f3a229.md:New Query fields (16): botMemoryHistory	memory
+vemna-feature:delta-53f3a229.md:New Query fields (16): botMemoryDiff	memory
+vemna-feature:delta-53f3a229.md:New Query fields (16): botJobHistory	schedule
+vemna-feature:delta-53f3a229.md:New Query fields (16): botSuggestions	schedule
+vemna-feature:delta-53f3a229.md:New Query fields (16): pairingGrants	remote
+vemna-feature:delta-53f3a229.md:New Query fields (16): remotes	remote
+vemna-feature:delta-53f3a229.md:New Query fields (16): askConversations	turn
+vemna-feature:delta-53f3a229.md:New Query fields (16): askConversation	turn
+vemna-feature:delta-53f3a229.md:New Query fields (16): askActivity	turn
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): createBot	topic
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): updateBot	topic
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): setBotPaused	topic
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): removeBot	topic
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): setBotListState	topic
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): answerBotRequest	activity
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): updateBotMemory	memory
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): undoBotMemoryChange	memory
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): captureBotFeedback	schedule
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): runBotJob	schedule
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): decideBotSuggestion	schedule
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): mintPairingCode	remote
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): revokePairingGrant	remote
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): addRemote	remote
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): removeRemote	remote
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): useRemote	remote
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): startAsk	turn
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): sendAskMessage	turn
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): cancelAsk	turn
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): confirmAskAction	turn
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): dismissAskAction	turn
+vemna-feature:delta-53f3a229.md:New Mutation fields (25): removeAskConversation	turn
+vemna-feature:delta-53f3a229.md:New types (92): fields and types: Bots core (23)	topic
+vemna-feature:delta-53f3a229.md:New types (92): fields and types: Bot activity (9)	activity
+vemna-feature:delta-53f3a229.md:New types (92): fields and types: Bot memory (12)	memory
+vemna-feature:delta-53f3a229.md:New types (92): fields and types: Bot jobs and suggestions (10)	schedule
+vemna-feature:delta-53f3a229.md:New types (92): fields and types: Pairing (5)	remote
+vemna-feature:delta-53f3a229.md:New types (92): fields and types: Remotes (5)	remote
+vemna-feature:delta-53f3a229.md:New types (92): fields and types: Ask (20)	turn
+vemna-feature:gateways-b.md:C1. C ABI (`CAnydocFFI` + `native/anydoc-ffi`)	connector
+vemna-feature:gateways-b.md:C13. Tests: CLI, config, catalog, SDK, request protocol	connector
+vemna-feature:gateways-b.md:C14. Tests: persistent auth	connector
+vemna-feature:gateways-b.md:C15. Tests: gateway behavior (drafts, mailbox, reply/forward, reads, retry)	connector
+vemna-feature:gateways-b.md:C17. Platform shim (C)	connector
+vemna-feature:gateways-b.md:C3. Package manifests (out of line counts above except 35)	evidence
+vemna-feature:gateways-c.md:1. Package manifest	provider
+vemna-feature:gateways-c.md:Credential environment variables (names only)	provider
+vemna-feature:gateways-c.md:Package manifest	provider
+vemna-feature:gateways-c.md:Platform notes	provider
+vemna-feature:agent-gateway.md:16. Conformance tooling (`scripts`)	provider
+vemna-feature:cli-3.md:K4. Web workflow-editor runtime shell and assistant vendor resolution	workflow
+vemna-feature:cli-4.md:Web workflow editor and configured-launch HTTP handlers	workflow
+vemna-feature:delta-53f3a229.md:11.1 What the package is	workflow
+vemna-feature:delta-53f3a229.md:11.2 Workflow structure	workflow
+vemna-feature:delta-53f3a229.md:11.3 Runtime features relied on	workflow
+vemna-feature:delta-53f3a229.md:11.5 Use as a conformance fixture	workflow
+vemna-feature:delta-53f3a229.md:2.1 Bots (identity, overview, board, list state)	topic
+vemna-feature:delta-53f3a229.md:2.10 GraphQL schema delta (exact) and related HTTP routes	service
+vemna-feature:delta-53f3a229.md:2.2 Bot activity and permission answers	activity
+vemna-feature:delta-53f3a229.md:2.3 Bot memory, jobs, suggestions, feedback	schedule
+vemna-feature:delta-53f3a229.md:2.4 Model and provider catalog (Models view)	provider
+vemna-feature:delta-53f3a229.md:2.8 Smaller behavior changes to existing features	evidence
+vemna-feature:delta-53f3a229.md:Activity model, journal, reducer, permission requests and recorder	activity
+vemna-feature:delta-53f3a229.md:Bot board and overview projection, list state	topic
+vemna-feature:delta-53f3a229.md:Bot job runner and scheduler (upkeep and look-around)	schedule
+vemna-feature:delta-53f3a229.md:Bot jobs: schedule due computation, job ledger, suggestions, look-around policy	schedule
+vemna-feature:delta-53f3a229.md:Bot run-time glue (run linker, activity runtime, memory runtime, run context)	topic
+vemna-feature:delta-53f3a229.md:Bots GraphQL executor and core bot contracts	topic
+vemna-feature:delta-53f3a229.md:BotsGraphQLProvider (GraphQL provider with remote forwarding)	remote
+vemna-feature:delta-53f3a229.md:Changed existing types	service
+vemna-feature:delta-53f3a229.md:HTTP routes (RielaWebAPIRouteTable)	service
+vemna-feature:delta-53f3a229.md:Model/provider catalog CLI, pairing, remotes, serve	remote
+vemna-feature:delta-53f3a229.md:New Mutation fields (25)	service
+vemna-feature:delta-53f3a229.md:New Query fields (16)	service
+vemna-feature:delta-53f3a229.md:New types (92): fields and types	service
+vemna-feature:delta-53f3a229.md:RielaCLI bots (bot commands, jobs, run-time glue)	topic
+vemna-feature:delta-53f3a229.md:RielaCore (bots, activity, memory, jobs, model catalog, surface catalog)	topic
+vemna-feature:delta-53f3a229.md:Routine bot wiring	schedule
+vemna-feature:delta-53f3a229.md:Settings and config client	service
+vemna-feature:delta-53f3a229.md:Surface catalog rows for bots, catalog, remotes and Ask	service
+vemna-feature:delta-53f3a229.md:Typed error codes (in `errors[].extensions.code`)	service
+vemna-feature:delta-53f3a229.md:examples/bot-routine-memory-upkeep (7 files, added)	schedule
+vemna-feature:delta-agy.md:riela	evidence
+vemna-feature:gateways-b.md:C4. Server and other clients (not ported; summary only)	evidence
+vemna-feature:infra.md:GitHub workflows (`.github/workflows/`)	evidence
+vemna-feature:infra.md:Tooling (`mise.toml`)	evidence
+vemna-plan:active:px-swift-relocation.md	evidence
+vemna-plan:active:w0-swiftstring-debugquote.md	evidence
+vemna-plan:completed:run00-relocate-emitters.md	evidence
+vemna-plan:active:p7b-pairing-remote-client.md	remote
+vemna-plan:active:p7b-pairing-remote-server.md	remote
+vemna-reference:README.md	evidence
+vemna-reference:agent-gateway.md	evidence
+vemna-reference:app-web.md	evidence
+vemna-reference:cli-1.md	evidence
+vemna-reference:cli-2.md	evidence
+vemna-reference:cli-3.md	evidence
+vemna-reference:cli-4.md	evidence
+vemna-reference:core-a.md	evidence
+vemna-reference:core-b.md	evidence
+vemna-reference:delta-53f3a229.md	evidence
+vemna-reference:delta-agy.md	evidence
+vemna-reference:gateways-a.md	evidence
+vemna-reference:gateways-b.md	evidence
+vemna-reference:gateways-c.md	evidence
+vemna-reference:infra.md	evidence
+vemna-reference:runtime-libs.md	evidence
+vemna-reference:services.md	evidence
+vemna-plan:active:p7b-ask-actions.md	turn
+vemna-plan:active:p7b-ask-adapter.md	turn
+vemna-plan:active:p7b-ask-cli.md	turn
+vemna-plan:active:p7b-ask-engine.md	turn
+vemna-plan:active:p7b-ask-mcp.md	turn
+vemna-plan:active:p7b-ask-model.md	turn
+vemna-plan:active:p7b-ask-store.md	turn
+vemna-plan:active:p7b-ask-tools.md	turn
+vemna-plan:active:p6-graphql-ask.md	turn
+vemna-plan:active:p7b-bots-cli.md	topic
+webapi:POST /api/v1/pairing/redeem	remote
+webapi:GET /api/v1/settings/api-keys	secrets
+webapi:POST /api/v1/settings/api-keys	secrets
+webapi:PUT /api/v1/settings/api-keys	secrets
+webapi:DELETE /api/v1/settings/api-keys	secrets

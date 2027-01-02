@@ -1,7 +1,0 @@
-{
-  "/steps/1/exit": 0,
-  "/steps/2/exit": 0,
-  "/steps/2/stdout": "{\"message\":\"parity-synthetic fixture\"}\n",
-  "/steps/3/exit": 2,
-  "/steps/4/stdout": "parity-synthetic\tenabled\n"
-}

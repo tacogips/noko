@@ -1,3 +1,0 @@
-#!/bin/sh
-# Deterministic, offline handler installed alongside the manifest.
-printf '%s\n' '{"fixture":"youtube-reader","status":"ok"}'

@@ -1,0 +1,1 @@
+{"workflowId": "base", "nodes": [{"id": "n", "kind": "agent", "prompt": "Summarize."}]}

@@ -1,0 +1,396 @@
+{
+  "version": 1,
+  "model": "tests/taskproof/Authority.qnt",
+  "seed": 12345,
+  "approval": {
+    "designCommit": "ab08316c4b26d3565cf1f26184fb3fc61d229c3a",
+    "baseDesignCommit": "bb8bd1d74dfe97e3338e0030179d1ba467894480",
+    "review": {
+      "path": ".riela/evidence/formal-taskremedy-review2.json",
+      "sha256": "71da64ad008bdb09cab3ab98deb4f7f1e2fc052b5c4bc1f87a631e4ed83b7c4d"
+    },
+    "adjudication": {
+      "path": ".riela/evidence/formal-taskremedy-plan.json",
+      "sha256": "7d0669e3025a6fdf7c1718e51ace07f594cbc0123d393907f639e1b629eaf977"
+    }
+  },
+  "baseline": {
+    "modelSha256": "b1e2db334bba00f6c5408fc3071067118ea7693f7d370668c798055e75188b5e",
+    "ravenCommit": "9fb5bc05a5e8e5299daec843e15e59b1f72c0258",
+    "recordedReplaySource": "f4615b20e256facbfa8ec10b6c4166196a946c16",
+    "producerInventory": {
+      "path": ".riela/evidence/task-Authority2.json",
+      "sha256": "6bb7df013b678d018820ae0eea70afaca17ecdf23365716083060d4807353f93",
+      "recordedLogSha256": "7f6bbd4ff2bab6746d95a9f2d5a9ecff1efef2622d8ba59f6a57370dbb5cef77"
+    },
+    "archive": [
+      {
+        "path": "historical/Authority.log.baseline",
+        "sha256": "2eb597bba0cc7f0ba9e0868e58c8a9aa785ce53bc0bd1f89118de94b67d2d259"
+      },
+      {
+        "path": "historical/formal-tp-authority-align.json.baseline",
+        "sha256": "a7639d801283473e02577d317277b6b6ed16dda689b958ddcd8219889cb3e86f"
+      },
+      {
+        "path": "historical/run-113.itf.json.baseline",
+        "sha256": "f48c94aac36b6c7a9445c7593542250eed8c32b5b76627e5a2587e95669fc7b6"
+      }
+    ],
+    "firstDifference": {
+      "row": 10,
+      "field": "reply.disposition",
+      "expected": "Observed",
+      "actual": "Refused"
+    },
+    "exitStatus": null,
+    "verdict": "historical disagreement; original execution provenance and reproduction pending"
+  },
+  "directed": {
+    "original": {
+      "traces": 25,
+      "rows": 228,
+      "witnesses": [
+        {
+          "name": "recovery_run",
+          "sequence": 0,
+          "rows": 11,
+          "baselineSha256": "3576c07b57fc618ce1e3da9024e13563648cd406bafa31eb4a35ce7b7caf5566"
+        },
+        {
+          "name": "invalid_pending_run",
+          "sequence": 1,
+          "rows": 4,
+          "baselineSha256": "b647ba40787903ed0f79d57ba3c780aacaea458fbf599631022dc301007690e4"
+        },
+        {
+          "name": "gate_run",
+          "sequence": 2,
+          "rows": 5,
+          "baselineSha256": "8d4d3bb74a4aedbd7f9e3ee7075a7a1abed5cdfd80559dab5ed33f20edce4711"
+        },
+        {
+          "name": "bindings_run",
+          "sequence": 3,
+          "rows": 36,
+          "baselineSha256": "65308fdbc6070369bffcc431fb852347082cd76b0f03e80b91c036e05dc01031"
+        },
+        {
+          "name": "commit_time_run",
+          "sequence": 4,
+          "rows": 16,
+          "baselineSha256": "4ed72efa9cc0d18585dc2090c17db77185fab81207069f6bea12ac0397d462db"
+        },
+        {
+          "name": "commit_last_run",
+          "sequence": 5,
+          "rows": 4,
+          "baselineSha256": "8cc89e146b1e4f7f07c66b08c928914bfee3cd09cefcbefa40a52d8e61e2dfb1"
+        },
+        {
+          "name": "pure_authority_run",
+          "sequence": 6,
+          "rows": 5,
+          "baselineSha256": "481f7365d06f4edbe6144fdccff489a3ef2e31e0a970b50937665f81bd5bb657"
+        },
+        {
+          "name": "close_gate_run",
+          "sequence": 7,
+          "rows": 5,
+          "baselineSha256": "6d772a61f44e468df3b763db2bc3b63689d6d8475ea1e2c8dd3d02a4ebbcc125"
+        },
+        {
+          "name": "prompt_time_run",
+          "sequence": 8,
+          "rows": 8,
+          "baselineSha256": "cdd77bbf3bc58a9341953194c01104c061053526ee12ac11df361e2ba62fd687"
+        },
+        {
+          "name": "elapsed_gate_run",
+          "sequence": 9,
+          "rows": 7,
+          "baselineSha256": "8c9ed07f1cc936526010dc26ff9346c8894c466113007582c57c6e070d39640c"
+        },
+        {
+          "name": "transfer_run",
+          "sequence": 10,
+          "rows": 8,
+          "baselineSha256": "903d327e634e151098cbf951e49413e21c00bb768a632529642cf1f9932ae7ad"
+        },
+        {
+          "name": "transfer_reverse_run",
+          "sequence": 11,
+          "rows": 6,
+          "baselineSha256": "027e60a767098adab5d230d51fd72c6fe138e54370e904afdacaecbb966ab5d8"
+        },
+        {
+          "name": "retry_run",
+          "sequence": 12,
+          "rows": 7,
+          "baselineSha256": "ccb98b11497d79dd44ac5ab4bc221f3529e669803cd76e2812f4f7785697e5e5"
+        },
+        {
+          "name": "uncertain_run",
+          "sequence": 13,
+          "rows": 9,
+          "baselineSha256": "0ec8b03f838356233f6c9f80ffa4cb93bc4d54030446466ea94ff842cfaeaf7e"
+        },
+        {
+          "name": "uncertain_empty_run",
+          "sequence": 14,
+          "rows": 6,
+          "baselineSha256": "451ba2b729fed00d5d947fd9c4c4479416f2f12381ddd8173074dcea012288e9"
+        },
+        {
+          "name": "bounds_run",
+          "sequence": 15,
+          "rows": 9,
+          "baselineSha256": "f8bfd37b105ed7b92270a75f9e7a051d76171cd5b955bd19ec203b7b6f307314"
+        },
+        {
+          "name": "cursor_run",
+          "sequence": 16,
+          "rows": 16,
+          "baselineSha256": "433cbbf5f7effd3d86270b72907889868573a6d8b37f1353217f221134327673"
+        },
+        {
+          "name": "delivered_reopen_run",
+          "sequence": 17,
+          "rows": 8,
+          "baselineSha256": "ef88cc172d672ef866aeb7f20c220310ebf5c68da4a9f1a7c9a933fd6f440bc6"
+        },
+        {
+          "name": "publishing_reopen_run",
+          "sequence": 18,
+          "rows": 10,
+          "baselineSha256": "497d7cc11c4c18092e56182c1fc86d95bdc0890a98e5c8cdc6bed9f98f6382d7"
+        },
+        {
+          "name": "lost_ack_run",
+          "sequence": 19,
+          "rows": 10,
+          "baselineSha256": "8613066c8a481968862a543d933d028be6c58f927e62fd7c0215d86da6d544b0"
+        },
+        {
+          "name": "live_sink_run",
+          "sequence": 20,
+          "rows": 7,
+          "baselineSha256": "e404f66d72febc867f8c51cf3bfa24a3c0a116216431fdca2a79f5ed449378e4"
+        },
+        {
+          "name": "cross_run",
+          "sequence": 21,
+          "rows": 4,
+          "baselineSha256": "6446ecb88aa8be61698dde1dd95f28f9f157e63558f89cdb573353f92b64a8c0"
+        },
+        {
+          "name": "cross_reverse_run",
+          "sequence": 22,
+          "rows": 4,
+          "baselineSha256": "4a801b58da1232b5e93554aedb20de4b38f00572ddf05beaf3325ca3faa4daca"
+        },
+        {
+          "name": "stale_decision_run",
+          "sequence": 23,
+          "rows": 6,
+          "baselineSha256": "a963d27dd0f9954e5d03336e2171d2a70df068548385d8173824202a9cd7ac3e"
+        },
+        {
+          "name": "root_run",
+          "sequence": 24,
+          "rows": 17,
+          "baselineSha256": "d040eb187e9fd642ad9cf4fe51ec87b1ba5369185772f04533ea1a1cfc92597c"
+        }
+      ]
+    },
+    "additions": {
+      "traces": 8,
+      "rows": 139,
+      "witnesses": [
+        {
+          "name": "stale_recovery_run",
+          "sequence": 25,
+          "rows": 5
+        },
+        {
+          "name": "recovery_boundary_run",
+          "sequence": 26,
+          "rows": 19
+        },
+        {
+          "name": "raw_prefix_run",
+          "sequence": 27,
+          "rows": 10
+        },
+        {
+          "name": "publication_cut_run",
+          "sequence": 28,
+          "rows": 12
+        },
+        {
+          "name": "publication_retry_run",
+          "sequence": 29,
+          "rows": 11
+        },
+        {
+          "name": "generation_reread_run",
+          "sequence": 30,
+          "rows": 12
+        },
+        {
+          "name": "short_lease_run",
+          "sequence": 31,
+          "rows": 9
+        },
+        {
+          "name": "retained_run113_run",
+          "sequence": 32,
+          "rows": 61
+        }
+      ]
+    },
+    "totalTraces": 33,
+    "totalRows": 367
+  },
+  "random": {
+    "maxSamples": 1000,
+    "maxSteps": 60,
+    "traces": 1000,
+    "maxRowsPerTrace": 61
+  },
+  "modelControls": [
+    {
+      "name": "ignore_current_waiting",
+      "action": "recoverWith",
+      "replacement": {
+        "from": "and db.phase == \"suspended/waiting\" and db.version == 3 and db.fence == 2",
+        "to": "and db.fence == 2"
+      },
+      "witness": "stale_recovery_run-25.itf.json",
+      "row": 4,
+      "field": "reply.disposition",
+      "clean": "Refused",
+      "mutant": "Observed",
+      "violates": "safe"
+    },
+    {
+      "name": "publish_intermediate_save",
+      "action": "save",
+      "replacement": {
+        "from": "else if (first and not(short)) { ...db, registration: \"publishing\", accepted: rows, cursor: db.cursor + 1, cursorStep: \"last\" }",
+        "to": "else if (first and not(short)) { ...db, registration: \"publishing\", rawRegistration: \"publishing\", accepted: rows, cursor: db.cursor + 1, cursorStep: \"last\" }"
+      },
+      "witness": "raw_prefix_run-27.itf.json",
+      "row": 6,
+      "field": "db.rawRegistration",
+      "clean": "delivered",
+      "mutant": "publishing",
+      "violates": "safe"
+    }
+  ],
+  "regressions": {
+    "full": {
+      "constructor": "retained_run113_run",
+      "sourceRows": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45,
+        46,
+        47,
+        48,
+        49,
+        50,
+        51,
+        52,
+        53,
+        54,
+        55,
+        56,
+        57,
+        58,
+        59,
+        60
+      ],
+      "correctedObservationRows": [
+        10,
+        11,
+        12,
+        20,
+        24,
+        28,
+        29,
+        31,
+        32,
+        33,
+        34,
+        41,
+        42,
+        43,
+        49,
+        52,
+        57,
+        58,
+        59,
+        60
+      ]
+    },
+    "minimizedCandidate": {
+      "constructor": "stale_recovery_run",
+      "sourceRows": [
+        0,
+        1,
+        2,
+        5,
+        10
+      ],
+      "originalFirstDifferenceRow": 10,
+      "candidateFirstDifferenceRow": 4,
+      "status": "requires original-schema reproduction and paired replay"
+    },
+    "positiveProducts": "Coordinator generates from the amended model and independently checks the complete input correspondence before replay. No expected states are stored here.",
+    "discovery": "Bind the directed constructors and their exact lengths in the replay corpus and the Phase 4 inventory. Historical archive extensions exclude all baseline products from positive ITF discovery."
+  }
+}

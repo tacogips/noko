@@ -1,0 +1,60 @@
+# Boundary vectors shared by the Odin package test, tests/anydoc/check.py (an independent
+# Python evaluation) and the Lean examples in Anydoc.lean. Expected values were written
+# by hand from the contract, never produced by the implementation.
+#
+# charge <cap> <used> <n> <accepted> <used_after>
+charge 10 0 10 true 10
+charge 10 0 11 false 0
+charge 10 4 6 true 10
+charge 10 4 7 false 4
+charge 10 10 0 true 10
+charge 10 10 1 false 10
+charge 0 0 0 true 0
+charge 0 0 1 false 0
+charge 5 6 0 false 6
+charge 18446744073709551615 18446744073709551615 0 true 18446744073709551615
+charge 18446744073709551615 1 18446744073709551615 false 1
+charge 18446744073709551615 0 18446744073709551615 true 18446744073709551615
+#
+# read <mode> <uid> <euid> <links> <device> <dir_device> <size> <item_cap> <batch_cap> <batch_used> <verdict>
+read 0o100600 501 501 1 7 7 100 1000 5000 0 Ok
+read 0o100400 501 501 1 7 7 100 1000 5000 0 Ok
+read 0o100200 501 501 1 7 7 100 1000 5000 0 Not_Private
+read 0o100000 501 501 1 7 7 100 1000 5000 0 Not_Private
+read 0o100644 501 501 1 7 7 100 1000 5000 0 Not_Private
+read 0o100660 501 501 1 7 7 100 1000 5000 0 Not_Private
+read 0o100604 501 501 1 7 7 100 1000 5000 0 Not_Private
+read 0o040700 501 501 1 7 7 100 1000 5000 0 Not_Regular
+read 0o120777 501 501 1 7 7 100 1000 5000 0 Not_Regular
+read 0o010600 501 501 1 7 7 100 1000 5000 0 Not_Regular
+read 0o140600 501 501 1 7 7 100 1000 5000 0 Not_Regular
+read 0o100600 502 501 1 7 7 100 1000 5000 0 Wrong_Owner
+read 0o100600 501 501 2 7 7 100 1000 5000 0 Linked
+read 0o100600 501 501 0 7 7 100 1000 5000 0 Linked
+read 0o100600 501 501 1 8 7 100 1000 5000 0 Other_Device
+read 0o100600 501 501 1 7 7 -1 1000 5000 0 Bad_Size
+read 0o100600 501 501 1 7 7 0 1000 5000 0 Ok
+read 0o100600 501 501 1 7 7 1000 1000 5000 0 Ok
+read 0o100600 501 501 1 7 7 1001 1000 5000 0 Too_Large
+read 0o100600 501 501 1 7 7 100 1000 5000 4900 Ok
+read 0o100600 501 501 1 7 7 100 1000 5000 4901 Batch_Input
+read 0o100600 501 501 1 7 7 100 1000 5000 5000 Batch_Input
+read 0o100600 501 501 1 7 7 0 1000 5000 5000 Ok
+#
+# EPUB admission prices, written by hand from docs/migration/epub.md (S = archive bytes):
+# epub_open <S> <units>          4*S + min(50331648, 32*S)
+# epub_import <S> <occ> <units>  min(134217728, 32*S + 4096*occ)
+epub_open 0 0
+epub_open 1 36
+epub_open 1000000 36000000
+epub_open 1500000 54000000
+epub_open 1572864 56623104
+epub_open 4000000 66331648
+epub_open 25000000 150331648
+epub_open 256000000 1074331648
+epub_import 0 1 4096
+epub_import 1000000 1024 36194304
+epub_import 4000000 1024 132194304
+epub_import 4194304 0 134217728
+epub_import 4194304 1 134217728
+epub_import 25000000 1024 134217728

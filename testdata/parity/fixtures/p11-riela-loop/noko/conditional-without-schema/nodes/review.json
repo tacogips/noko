@@ -1,7 +1,0 @@
-{
-  "id": "review",
-  "executionBackend": "codex-agent",
-  "agentSandbox": "read-only",
-  "model": "gpt-5.5",
-  "promptTemplate": "Synthetic review."
-}

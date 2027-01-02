@@ -1,0 +1,52 @@
+# RC4 single-shot ownership transfer
+
+Proposed for independent read-only design review. Require explicit approval before implementation.
+
+## Scope and precedent
+
+Accept one already computed occurrence for an admitted routine. The only effect is one durable local dispatch record. Count actual inserted records across all owners. No worker runs. This proves no external delivery guarantee. Leave date calculation, recurring work, overlap policy, scheduling and remote execution open.
+
+At Noko `a5e62e1aa6e2420f1a24de437dcba95ebf516340`, routine service rechecked locked inputs before compare-write. Routine records carried remote and overlap settings. Overlap admission distinguished enqueue from start. Session claim required the expected snapshot and generation fence. Transfer also took an execution ID. Worker fencing tests kept later claims possible after a stale lease. These are precedents for [RC4](recovery-cases.md), not evidence of this race passing.
+
+## One production owner
+
+* Add typed synchronous operations in `odin/eventstore` for explicit claim initialization, enqueue, transfer, compare-and-claim and read-only inspection. An importing local host supplies admitted bindings. No CLI route, generic SQL access, worker callback or service start. Leave runstate, runstore, catalog and existing active work untouched.
+* Reuse the private descriptor checks, exclusive lock, pinned Hako SQLite binding and durable transactions behind `noko events`. Select a distinct fixed claim schema only at explicit initialization in an empty private root. Use one database for authority, queue, effects and receipts. Keep the four-table event schema and its strict opener unchanged. Reject cross-opening before writes. Never migrate an event ledger, attach a shadow database or mirror state in a controller.
+* Put pure transition decisions in `odin/eventstore/policy` for production and replay without filesystem imports. Keep handles, statements, codecs and test barriers private. Borrow inputs until return. Copy columns before advancing statements. Return caller-owned snapshots with one destroy operation. Release scratch, locks and handles on all exits including cancellation and allocation failure.
+
+## Checked contract
+
+Trust the admitting local host, cooperating processes, stable private storage, locking and sync. A path or parent observation grants no authority. Bind the store's generated authority and instance to every request. Key ownership by routine within that scope. Key the occurrence by that scope, routine and canonical precomputed occurrence ID. Never include revision, attempt, owner or generation in effect uniqueness.
+
+Initialize the routine with an explicit owner ID, execution ID, pinned revision ID, generation one, lease deadline and admitted route. Require bounded canonical IDs using event policy validation and byte equality. Reject empty, truncated, oversized, aliased or malformed values. Use positive signed 64-bit generations and checked time inputs in one unit. Require a trusted host time sample at the decision. Expiry includes equality. Caller flags cannot grant local rights.
+
+Serialize all writes under the same store lock and immediate transaction. Reload authority, queue and prior results inside it. Compare the full expected binding including both prior IDs, revision, generation, deadline and route. Recheck root identity and conditional row counts before commit. Commit is the linearization point. Persist each request ID with its exact operation, arguments and outcome. Exact duplicates return historical receipts marked replay with no new effect or authority. Changed reuse conflicts. Inspection never writes.
+
+1. **Enqueue** requires current unexpired authority. Insert an immutable candidate pinned to that binding and occurrence. Coalesce exact repeats. Enqueue grants no dispatch right. A delayed old enqueue after replacement returns superseded. A committed winner blocks every new candidate for that key.
+2. **Transfer** requires explicit host authorization and exact current predecessor even after expiry. Require a distinct successor owner, fresh execution ID, explicit revision and valid new deadline. Preserve or narrow admission. Check maximum before adding one. Atomically advance ownership and supersede outstanding old candidates with durable receipts. Keep original bytes and committed work intact. Allow a fresh successor enqueue for the same unclaimed occurrence. Neither expiry nor a zero-active parent snapshot performs transfer.
+3. **Compare-and-claim** requires the exact queued candidate ID and binding, current generation, live lease and local grant. Reject remote-only admission even after transfer. Atomically consume the candidate, insert the unique immutable effect with winning execution and revision, and record its receipt. No effect before commit. No subsequent operation clears the winner. An old winner remains pinned even when future authority changes.
+4. Return a durable **superseded** receipt for a known displaced attempt and **skipped** for an expired or already won attempt. Bind the loser to its own input and reason. Include the winner reference when known. A delayed loser cannot alter the winner or successor. Unknown identities, forged prior IDs, mismatched candidates, privilege expansion and overflow fail without mutation. Distinguish refusal from storage failure.
+
+Only initialization creates storage. Refuse missing, unreadable, corrupt, inconsistent, unsupported or unsafe stores without reset or repair. Bound lock waits. Roll back known precommit failures. On ambiguous commit, lost ACK or postcommit output failure report uncertainty if reachable. Reopen and inspect by exact identity. Never automatically retry delivery or infer a free slot from missing acknowledgement. If evidence cannot be read, stop. A recorded success is historical evidence only.
+
+## Offline acceptance
+
+Add `tests/claim_transfer` with two real subprocess clients importing the public API against one private database. Use test-only pipe barriers before lock acquisition, inside the transaction before commit and after commit before reply. Require observed contention or blocked entry, release explicitly and join both children with bounded waits. No timing sleeps. Reopen from a fresh process after each cut. Compare public receipts with independently read persisted rows, original bytes and effect count.
+
+* Queue A at revision R1. Pause its claim. Transfer A to B at R2. Enqueue and claim the same key as B. Release A and require superseded with only B's effect. Reverse commit order with A holding the transaction first. Transfer after A commits despite a stale empty parent view. Require B skipped and only A's R1 effect. Repeat with a previously committed claim.
+* Race enqueue against transfer in both orders. Require a retained superseded candidate or a refused stale enqueue respectively. Race two transfers from one predecessor. Only one advances. Repeat with owner ID reuse after another transfer and delayed old generation. Check an independent occurrence still succeeds.
+* Stop the winning client before commit and after commit before ACK. Require zero or one effect respectively after reopen. Inspect before any explicit next action. Repeat lost replies for transfer and loser receipts. Replay exact and changed requests. Test just before, at and after expiry, including expiry after success. Never observe a second effect.
+* Vary each identity and prior field alone. Check maximum generation and its predecessor, invalid times, remote-only fallback and attempted route widening. Check busy, cancelled, failed write, allocation failure, unreadable startup, malformed rows, missing files, links and replaced roots. Assert bounded errors, no partial state, no leaks and no recreation. Compare old event store bytes before and after refused opens. Check unchanged active records.
+* Run checked debug and `-o:speed` clients and real Noko CLI binaries. Check existing event behavior, help, discovery fields and exits through the CLI. Exercise transfer through the library only. Track allocations and descriptor cleanup. Check compiler import reports and a negative private import. Require pinned Hako linkage and policy isolation from storage, providers, UI and network.
+
+## Proof and integration
+
+Run Lean over reachable histories from empty effects. Prove by induction that two successful fresh inserts for one key are impossible across transfer, expiry, reply loss and replay. Prove winner binding preservation and stale-generation exclusion. Count insert actions independently of the final map. Assume serialized atomic commits. Test that assumption in the process cases. Check boundary examples and reject proof holes and new axioms.
+
+Specify Quint independently with two owners, revisions, a queue, authority, lease, receipt history and an effect sequence. Record init and every operation with inputs. Require deterministic witnesses for both orderings, delayed loser, expiry equality, lost ACK, committed winner, overflow and remote denial. Run pinned model checks and seeded simulation. Replay ITF from init through production decisions using inputs alone. Compare every decision, binding, candidate, receipt and effect after each step. Require targeted mismatches for separate mutants dropping the fence, keying by revision, retrying on ACK loss, accepting expiry equality, hiding the loser or granting local fallback. Require clean replay before and after. Retain seed and minimize genuine regressions under tests.
+
+Wire `verify:claim-transfer` into `mise.toml` and the test aggregate with pinned prerequisites, proof, replay, package and native checks. Keep event delivery, discovery, release checks and dependency pins intact. Fail closed on missing prerequisites, witnesses or incomplete evidence.
+
+Resolve `root=$(python3 -B scripts/odin_paths.py)` before changing HOME. Use `mktemp -d "$root/run.XXXXXXXX"` for isolated HOME, TMPDIR, TMP, TEMP and synthetic fixtures. Separate verification binaries and traces under unique `.raven` subdirectories. Clean only owned scratch. No user data, secrets, live providers, network, UI, timers or background jobs.
+
+Verification owns `git diff --check HEAD` and `mise run --jobs 1 verify:claim-transfer ::: verify:event-delivery`. Record final exit status and complete log path for each. The coordinator runs `mise run test` on integrated sources. No checks executed at design time.

@@ -1,0 +1,2 @@
+/Volumes/NVME 4TB/builds/raven/noko-56eb72958994863e/taskproof-native-l704ilyd/Interrupt/directed/idle_run-2.itf.json row=4 field=state.expiry expected=100000000 actual=99000000
+taskproof Interrupt path="/Volumes/NVME 4TB/builds/raven/noko-56eb72958994863e/taskproof-native-l704ilyd/Interrupt/directed/idle_run-2.itf.json" expected_seed=12345 replay failed

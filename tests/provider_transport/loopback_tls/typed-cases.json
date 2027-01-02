@@ -1,0 +1,18 @@
+{
+  "dests": {
+    "openrouter-decisions": {"authority": "openrouter.ai", "origin": "/api/alpha/decisions"},
+    "openrouter-extractions": {"authority": "openrouter.ai", "origin": "/api/alpha/extractions"},
+    "typesafe-systemone": {"authority": "api.typesafe.ai", "origin": "/v1/systemone"}
+  },
+  "cases": [
+    {"name": "valid_openrouter_decisions", "scenario": "ok_stream", "dest": "openrouter-decisions", "resp_status": 200},
+    {"name": "valid_openrouter_extractions", "scenario": "ok_stream", "dest": "openrouter-extractions", "resp_status": 200},
+    {"name": "valid_typesafe_systemone", "scenario": "ok_stream", "dest": "typesafe-systemone", "resp_status": 200},
+    {"name": "wrong_san_openrouter_decisions", "scenario": "wrong_san", "dest": "openrouter-decisions", "check": "refused", "err": "Tls_Validation", "phase": "Handshake", "fault": "Tls_Validation", "writes": "none"},
+    {"name": "wrong_san_openrouter_extractions", "scenario": "wrong_san", "dest": "openrouter-extractions", "check": "refused", "err": "Tls_Validation", "phase": "Handshake", "fault": "Tls_Validation", "writes": "none"},
+    {"name": "wrong_san_typesafe_systemone", "scenario": "wrong_san", "dest": "typesafe-systemone", "check": "refused", "err": "Tls_Validation", "phase": "Handshake", "fault": "Tls_Validation", "writes": "none"},
+    {"name": "unknown_ca_openrouter_decisions", "scenario": "unknown_ca", "dest": "openrouter-decisions", "check": "refused", "err": "Tls_Validation", "phase": "Handshake", "fault": "Tls_Validation", "writes": "none"},
+    {"name": "unknown_ca_openrouter_extractions", "scenario": "unknown_ca", "dest": "openrouter-extractions", "check": "refused", "err": "Tls_Validation", "phase": "Handshake", "fault": "Tls_Validation", "writes": "none"},
+    {"name": "unknown_ca_typesafe_systemone", "scenario": "unknown_ca", "dest": "typesafe-systemone", "check": "refused", "err": "Tls_Validation", "phase": "Handshake", "fault": "Tls_Validation", "writes": "none"}
+  ]
+}

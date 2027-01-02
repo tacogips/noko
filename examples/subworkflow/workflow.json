@@ -1,1 +1,0 @@
-{"id":"parent","nodes":[{"id":"start","kind":"agent"}],"transitions":[{"fromStepId":"start","target":{"kind":"crossWorkflow","workflowId":"child"}}]}

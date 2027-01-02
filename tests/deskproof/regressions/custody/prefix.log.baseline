@@ -1,0 +1,2 @@
+custody trace=absent_to_present_run.itf.json step=1 field=outcome.primary expected=None actual=Identity
+deskproof custody: failed trace 0 at absent_to_present_run.itf.json

@@ -1,0 +1,2 @@
+handoff trace="broken_prepare_run.itf.json" step=5 field=spawn.turn expected=controlled production slot turn actual=no public single-turn service entry
+deskproof handoff: failed trace 0 at broken_prepare_run.itf.json

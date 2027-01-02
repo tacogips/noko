@@ -1,0 +1,5 @@
+{"#meta":{"source":"tests/knowledge_operations/model.qnt","description":"minimal stale update that must keep the document"},"vars":["world","inp","status"],"states":[
+{"#meta":{"index":0},"world":{"ver":0,"first":{"live":false,"tomb":false,"locked":false,"rev":0,"content":0},"second":{"live":false,"tomb":false,"locked":false,"rev":0,"content":0},"published":{"exists":false,"gen":0,"ver":0,"c1":0,"c2":0},"upserted":0,"removed":0},"inp":{"op":"init","key":0,"rev":0,"content":0},"status":"Ok"},
+{"#meta":{"index":1},"world":{"ver":1,"first":{"live":true,"tomb":false,"locked":false,"rev":1,"content":1},"second":{"live":false,"tomb":false,"locked":false,"rev":0,"content":0},"published":{"exists":false,"gen":0,"ver":0,"c1":0,"c2":0},"upserted":0,"removed":0},"inp":{"op":"add","key":1,"rev":0,"content":1},"status":"Ok"},
+{"#meta":{"index":2},"world":{"ver":1,"first":{"live":true,"tomb":false,"locked":false,"rev":1,"content":1},"second":{"live":false,"tomb":false,"locked":false,"rev":0,"content":0},"published":{"exists":false,"gen":0,"ver":0,"c1":0,"c2":0},"upserted":0,"removed":0},"inp":{"op":"update","key":1,"rev":2,"content":3},"status":"Stale_Revision"}
+]}

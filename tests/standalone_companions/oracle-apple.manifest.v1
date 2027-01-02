@@ -1,0 +1,12 @@
+noko.companions.v1
+1.2.3 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 2222222222222222222222222222222222222222222222222222222222222222 darwin-arm64 14.0 FIXTURE001 apple 1
+bin dir 0700 0 - - -
+bin/NokoAppleNotifier.app dir 0755 0 - - -
+bin/NokoAppleNotifier.app/Contents dir 0755 0 - - -
+bin/NokoAppleNotifier.app/Contents/Info.plist file 0644 14 513ff812698ec1fabb9a28215ee30f0c9afec410e788a60cc07945b163cb5734 - -
+bin/NokoAppleNotifier.app/Contents/MacOS dir 0755 0 - - -
+bin/NokoAppleNotifier.app/Contents/MacOS/NokoAppleNotifier exe 0755 23 85546e3cb08dea53c95903ec1f75dc28b587f924ed88b4fdda5b23443270376b com.tacogips.noko-apple.notifier 6666666666666666666666666666666666666666
+bin/NokoAppleNotifier.app/Contents/_CodeSignature dir 0755 0 - - -
+bin/NokoAppleNotifier.app/Contents/_CodeSignature/CodeResources file 0644 22 9fe31f66aa3e20622c5730339d282a1130c8a06e361233e20810486c9d59e569 - -
+bin/noko exe 0755 19 909c503d00120610a1f0400059e3d8cf23456380b0d25c7d56f22de703262b17 com.tacogips.noko 2222222222222222222222222222222222222222
+bin/noko-storage exe 0755 16 64fe53547c695e38de8f6f10e8c2f62b99e4f5c248a552efd35a35910eae9302 com.tacogips.noko.storage 4444444444444444444444444444444444444444

@@ -1,8 +1,0 @@
-{
-  "workflowId": "token-totals",
-  "description": "Synthetic usage without a backend-reported total.",
-  "entryStepId": "derived",
-  "nodes": [{ "id": "derived", "nodeFile": "nodes/derived.json" }],
-  "steps": [{ "id": "derived", "nodeId": "derived", "role": "worker" }],
-  "defaults": { "maxLoopIterations": 3, "nodeTimeoutMs": 60000 }
-}

@@ -1,0 +1,20 @@
+[INFO ] --- [2026-12-31 11:13:05] Starting test runner with 1 thread.
+[INFO ] --- [2026-12-31 11:13:05] The random seed sent to every test is: 446661975484417. Set with -define:ODIN_TEST_RANDOM_SEED=n.
+[INFO ] --- [2026-12-31 11:13:05] Memory tracking is enabled. Tests will log their memory usage if there's an issue.
+[INFO ] --- [2026-12-31 11:13:05] < Final Mem/ Total Mem> <  Peak Mem> (#Free/Alloc) :: [package.test_name]
+[INFO ] --- [2026-12-31 11:13:05] Test #0 main.inboxproof_history changed state to Running.
+chat-test
+inboxproof history torn_archived_inputs_test.itf.json 61
+chat-test
+inboxproof history prune-12.itf.json 12
+chat-test
+inboxproof history prune-11.itf.json 11
+chat-test
+inboxproof history torn-21.itf.json 21
+chat-test
+inboxproof history torn-20.itf.json 20
+inboxproof history complete 5 125
+[INFO ] --- [2026-12-31 11:13:07] Test #0 main.inboxproof_history changed state to Successful.
+
+Finished 1 test in 1.722504s. The test was successful.
+

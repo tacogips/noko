@@ -1,0 +1,98 @@
+[
+  {
+    "name": "heartbeat-reset",
+    "package": "recovery",
+    "file": "engine.odin",
+    "edits": [
+      {
+        "anchor": "\ta.last_heartbeat_ms = now\n\ta.last_seq = req.seq\n\tr.status, r.reason, r.committed",
+        "mutant": "\ta.last_heartbeat_ms = now\n\ta.last_progress_ms = now\n\ta.last_seq = req.seq\n\tr.status, r.reason, r.committed"
+      }
+    ],
+    "trace": "heartbeat_run",
+    "step": 5,
+    "action": "beat",
+    "require": ["elp"],
+    "allow": ["elp"]
+  },
+  {
+    "name": "stale-acceptance",
+    "package": "runprogress",
+    "file": "evidence.odin",
+    "edits": [
+      {
+        "anchor": "if ev.generation != b.generation {return {}, .Stale_Generation}",
+        "mutant": "if false {return {}, .Stale_Generation}"
+      }
+    ],
+    "trace": "stale_run",
+    "step": 9,
+    "action": "ev_stale_gen",
+    "require": ["stat", "en_rev", "elp"],
+    "allow": ["stat", "en_rev", "elp", "seq", "eclk", "clk", "rs_rev", "jr", "lp"]
+  },
+  {
+    "name": "missing-stop",
+    "package": "runprogress",
+    "file": "replace.odin",
+    "edits": [
+      {
+        "anchor": "if !f.stop_confirmed {return .Not_Confirmed}",
+        "mutant": ""
+      }
+    ],
+    "trace": "unstopped_run",
+    "step": 7,
+    "action": "try_replace",
+    "require": ["deny"],
+    "allow": ["deny"]
+  },
+  {
+    "name": "ignored-cancel",
+    "package": "runprogress",
+    "file": "replace.odin",
+    "edits": [
+      {
+        "anchor": "if f.cancelled {return .Cancelled}",
+        "mutant": ""
+      }
+    ],
+    "trace": "cancel_blocks_run",
+    "step": 8,
+    "action": "try_replace",
+    "require": ["deny", "stat", "term"],
+    "allow": ["deny", "stat", "term", "rs_rev", "jr", "akey", "act", "lp", "clk"]
+  },
+  {
+    "name": "budget-bypass",
+    "package": "runprogress",
+    "file": "replace.odin",
+    "edits": [
+      {
+        "anchor": "if f.root_used >= f.root_limit {return .Root_Limit}",
+        "mutant": ""
+      }
+    ],
+    "trace": "root_limit_run",
+    "step": 8,
+    "action": "try_replace",
+    "require": ["deny", "stat", "repl", "root"],
+    "allow": ["deny", "stat", "repl", "root", "rs_rev", "jr", "att", "akey", "act", "lp", "clk"]
+  },
+  {
+    "name": "duplicate-launch",
+    "package": "recovery",
+    "file": "engine.odin",
+    "edits": [
+      {
+        "anchor": "if i < 0 || s.attempts[i].phase != .Stopping {",
+        "mutant": "if i < 0 {"
+      }
+    ],
+    "trace": "dup_launch_run",
+    "step": 11,
+    "action": "dup_confirm",
+    "require": ["stat", "next", "en_rev", "rcpt"],
+    "allow": ["stat", "next", "en_rev", "rcpt", "valid"]
+  }
+]

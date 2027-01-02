@@ -1,0 +1,8 @@
+{
+  "workflowId": "review-loop",
+  "nodes": [{"id": "n", "kind": "agent", "prompt": "Review."}],
+  "steps": [
+    {"id": "review", "nodeId": "n", "transitions": [{"toStepId": "done", "label": "needs-work"}]},
+    {"id": "done", "nodeId": "n"}
+  ]
+}

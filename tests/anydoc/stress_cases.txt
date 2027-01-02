@@ -1,0 +1,79 @@
+# EPUB stress and exact-charge cases. Every row runs as its own Continue batch with
+# explicit limits, written by hand from docs/migration/epub.md (never from Odin constants).
+#
+# name op work_cap md_cap format failure truncated input work reads output golden
+#
+# work_cap, md_cap: `-` keeps the default limit, otherwise an expression.
+# input, work, reads, output: the batch budget after the run; `-` is not compared.
+# golden: a file under golden/, `-` for empty Markdown, `*` when the text is not compared.
+#
+# Expressions are integers, `size` (file size), `marker` (min(size, 58)), `open`
+# (4*size + min(48 MiB, 32*size)) and `import:N` (min(128 MiB, 32*size + 4096*N)), joined by
+# + and -. Page validation of the spring book is 9 bytes and its full write is 13 bytes.
+
+# ---- Detect: early marker charges (single item, no EINTR) ----
+pk8.epub        Detect  -  -  Unknown  Unsupported  false  8     8            1  -  -
+pk57.epub       Detect  -  -  Unknown  Unsupported  false  size  size         2  -  -
+book.epub       Detect  -  -  Unknown  Unsupported  false  58    58           2  -  -
+spoof.epub      Detect  -  -  Unknown  Unsupported  false  58    58           2  -  -
+flags1.epub     Detect  -  -  Unknown  Unsupported  false  58    58           2  -  -
+flags8.epub     Detect  -  -  Unknown  Unsupported  false  58    58           2  -  -
+plain.epub      Detect  -  -  Unknown  Unsupported  false  8     8            1  -  -
+renamed.txt     Detect  -  -  Unknown  Unsupported  false  8     8            1  -  -
+renamed.zip     Detect  -  -  Unknown  Unsupported  false  8     8            1  -  -
+
+# ---- Detect: cold classification (index and spine only; no import is priced) ----
+春.epub         Detect  -  -  Epub     None         false  size  marker+open  4  -  -
+Mixed.EpUb      Detect  -  -  Epub     None         false  size  marker+open  4  -  -
+ncx.epub        Detect  -  -  Epub     None         false  size  marker+open  4  -  -
+flags800.epub   Detect  -  -  Epub     None         false  size  marker+open  4  -  -
+badcrc.epub     Detect  -  -  Epub     None         false  size  marker+open  4  -  -
+empty.epub      Detect  -  -  Epub     None         false  size  marker+open  4  -  -
+rows1025.epub   Detect  -  -  Epub     None         false  size  marker+open  4  -  -
+badopf.epub     Detect  -  -  Unknown  Malformed    false  size  marker+open  4  -  -
+traversal.epub  Detect  -  -  Unknown  Malformed    false  size  marker+open  4  -  -
+encrypted.epub  Detect  -  -  Unknown  Malformed    false  size  marker+open  4  -  -
+
+# ---- Convert: dispatch, marker mismatch and non-book fallbacks ----
+pk8.epub        Convert -  -  Unknown  Unsupported  false  size  size         2  0  -
+pk57.epub       Convert -  -  Unknown  Unsupported  false  size  size         2  0  -
+book.epub       Convert -  -  Unknown  Unsupported  false  size  58           2  0  -
+spoof.epub      Convert -  -  Unknown  Unsupported  false  size  58           2  0  -
+flags1.epub     Convert -  -  Unknown  Unsupported  false  size  58           2  0  -
+flags8.epub     Convert -  -  Unknown  Unsupported  false  size  58           2  0  -
+plain.epub      Convert -  -  Unknown  Unsupported  false  size  0            2  0  -
+renamed.txt     Convert -  -  Unknown  Unsupported  false  size  0            2  0  -
+renamed.zip     Convert -  -  Unknown  Unsupported  false  size  0            2  0  -
+
+# ---- Convert: exact usage and truncation ----
+春.epub         Convert -  -  Epub     None         false  size  marker+open+import:3+9+13  2  13  spring.out
+Mixed.EpUb      Convert -  -  Epub     None         false  size  marker+open+import:3+9+13  2  13  spring.out
+ncx.epub        Convert -  -  Epub     None         false  size  marker+open+import:3+9+13  2  13  spring.out
+flags800.epub   Convert -  -  Epub     None         false  size  marker+open+import:3+9+13  2  13  spring.out
+春.epub         Convert -  13 Epub     None         false  size  marker+open+import:3+9+13  2  13  spring.out
+春.epub         Convert -  10 Epub     None         true   size  marker+open+import:3+9+10  2  10  spring_10.out
+春.epub         Convert -  6  Epub     None         true   size  marker+open+import:3+9+5   2  5   spring_6.out
+春.epub         Convert -  2  Epub     None         true   size  marker+open+import:3+9    2  0   -
+
+# ---- Convert: one unit short at every stage ----
+春.epub         Convert marker-1                    -  Unknown  Limit  false  size  0                            2  0   -
+春.epub         Convert marker+open-1               -  Unknown  Limit  false  size  marker                       2  0   -
+春.epub         Convert marker+open                 -  Unknown  Limit  false  size  marker+open                  2  0   -
+春.epub         Convert marker+open+import:3-1      -  Unknown  Limit  false  size  marker+open                  2  0   -
+春.epub         Convert marker+open+import:3        -  Unknown  Limit  false  size  marker+open+import:3        2  0   -
+春.epub         Convert marker+open+import:3+5      -  Unknown  Limit  false  size  marker+open+import:3+3      2  0   -
+春.epub         Convert marker+open+import:3+21     -  Unknown  Limit  false  size  marker+open+import:3+19     2  10  -
+春.epub         Convert marker+open+import:3+22     -  Epub     None   false  size  marker+open+import:3+22     2  13  spring.out
+
+# ---- Convert: reader failures stay closed, cold detection differs from failed import ----
+badopf.epub     Convert -  -  Unknown  Malformed    false  size  marker+open  2  0  -
+traversal.epub  Convert -  -  Unknown  Malformed    false  size  marker+open  2  0  -
+encrypted.epub  Convert -  -  Unknown  Malformed    false  size  marker+open  2  0  -
+badcrc.epub     Convert -  -  Unknown  Malformed    false  size  marker+open+import:3  2  0  -
+empty.epub      Convert -  -  Unknown  Missing_Text false  size  marker+open+import:3  2  0  -
+
+# ---- Convert: occurrence and expansion limits ----
+rows1024.epub   Convert -  -  Epub     None         false  size  -            2  5118  *
+rows1025.epub   Convert -  -  Unknown  Limit        false  size  marker+open  2  0     -
+over_spine.epub Convert -  -  Unknown  Limit        false  size  -            2  0     -
+bomb.epub       Convert -  -  Unknown  Limit        false  size  -            2  0     -

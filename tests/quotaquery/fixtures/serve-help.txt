@@ -1,0 +1,56 @@
+Usage: noko serve [--profile NAME] [--host 127.0.0.1] [--port PORT]
+       noko serve [--profile NAME] --store ROOT --scope user|project [--port PORT]
+       noko serve [--store ROOT --scope S] --console-source FILE...
+                  [--console-runs ROOT --console-run N ID...]
+       noko serve [--profile NAME] --profile-dir ROOT [--port PORT]
+       noko serve --graphql-public [--store ROOT --scope S] [--graphql-runs ROOT]
+                  [--graphql-write]
+                  [--graphql-console [--console-source FILE]...
+                   [--console-runs ROOT --console-run N ID...]]
+                  [--graphql-catalog STORE --graphql-catalog-config CONFIG
+                   [--graphql-catalog-registry] [--graphql-catalog-source]
+                   [--graphql-catalog-author] [--graphql-catalog-delete]
+                   [--graphql-catalog-activate] [--graphql-catalog-deactivate]
+                   [--graphql-catalog-consolidate]
+                   [--graphql-catalog-project STORE
+                    --graphql-catalog-project-config CONFIG]
+                   [--graphql-catalog-bundle HANDLE=FILE]...
+                   [--graphql-catalog-local-root ROOT]
+                   [--graphql-catalog-consolidate-min N]
+                   [--graphql-catalog-consolidate-max N]]
+                  [--profile-dir ROOT [--graphql-config FIELD [OPERANDS]]...
+                  [--graphql-provider OP [--actor ACTOR] [--expected-revision N]]...]
+       noko serve --auth-root ROOT --auth-origin ORIGIN [--port PORT]
+       noko serve --profile NAME --editor-root ROOT [--editor-write]
+                  [--editor-agent AGENT --editor-agent-executable EXE
+                   [--editor-agent-home DIR] [--editor-agent-model MODEL]
+                   [--editor-agent-access LEVEL] [--editor-agent-deadline-ms N]]
+       noko serve {status|health|overview|graphql}
+
+Serve the loopback bootstrap, health, overview and /graphql endpoints.
+Defaults are host 127.0.0.1, port 8787 and profile default. Port 0 asks the
+operating system for a free port. Passkey sign-in stays unavailable unless
+--auth-root and --auth-origin are both given.
+--store and --scope select one private instance store for noko environment
+status and reload. Both are required together and ROOT is absolute.
+--console-source grants one private workflow file to the read-only console
+routes (up to 16). --console-runs and --console-run assign journal N of a
+private run root to instance ID (up to 16) and need a source and --store.
+--profile-dir reports the desired port and enabled flag of the adopted
+configuration ROOT whose active profile is NAME. It is read only and never
+moves the listener.
+--editor-root mounts one private project for the workflow editor and needs one
+--profile. --editor-write allows copies, launches and drafts. --editor-agent
+lets that agent write workflow drafts from a description. It runs with full
+access unless --editor-agent-access says otherwise.
+--graphql-public answers /graphql with the composite JSON schema instead of the
+single typed root. It grants nothing by itself. --graphql-runs grants one
+separate private session store to the session queries. --graphql-write allows
+instance mutations and needs the NOKO_WEB_INSTANCE_WRITES writer.
+--graphql-catalog and --graphql-catalog-config together grant read only
+workflow definition history from one private catalog store and its
+configuration directory. The other --graphql-catalog flags each grant one part
+of the public workflow registry over that store.
+--graphql-console adds the read-only consoleInstances, consoleInstance and
+opsOverview queries over --store. opsOverview reads the --console-source and
+--console-run grants and needs at least one source.

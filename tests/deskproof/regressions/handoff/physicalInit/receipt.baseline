@@ -1,0 +1,187 @@
+{
+  "model": "handoff",
+  "init": "physicalInit",
+  "source": "tests/deskproof/handoff.qnt",
+  "commit": "72146dd66be9378bb6cb493f31a859031ec2321f",
+  "sourceSha256": "ed27bf72e85afb9c59b46d8d9ff7d5b3aff03425ee8deb30b6b611aab0cb3324",
+  "raven": "9fb5bc05a5e8e5299daec843e15e59b1f72c0258",
+  "purpose": "Historical negative only. The original Veil failure is preserved. The last event is the first failure of child result agreement in this exact word.",
+  "firstBadState": 11,
+  "expected": "s.childResult == s.childFailure",
+  "observed": {
+    "s.childResult": "Indeterminate",
+    "s.childFailure": "AdmissionInterrupted"
+  },
+  "initial": {
+    "evidenceKey": "0624b8565a1c240d88bce98818ad7b2e0b4a3364bea4d4650625baf98eb93b31",
+    "manifestSha256": "3dc7643398dbae671a6766aba9df7ffa4e470023d6e3bafb1e8fc846abb3758c",
+    "manifest": "/Volumes/NVME 4TB/builds/noko-slices/slots/evidence/0624b8565a1c.shwwj4ar/result.json",
+    "argv": [
+      "/Users/taco/gits/tacogips/noko/.raven/raven",
+      "quint",
+      "verify",
+      "tests/deskproof/handoff.qnt",
+      "--invariant",
+      "safe"
+    ],
+    "toolSha256": "6dfcb23778358a2fa3c8edbe7ee96b3638016df957f896de544fe1acbafffbd9",
+    "toolInputsHash": "31e9a6f583cc931c0e041e160fd5c52423ef11a799cdbd980d01d75d559e9c6a",
+    "result": "passed",
+    "exit": 0,
+    "log": {
+      "length": 90,
+      "path": "/Volumes/NVME 4TB/builds/noko-slices/slots/evidence/0624b8565a1c.shwwj4ar/output.log",
+      "sha256": "1a1764f228131f4c5b29d1b8e02202c9326da65b3e76cad8b92d1a06a0804fbf"
+    }
+  },
+  "verification": {
+    "evidenceKey": "e571bb0f9f6a5a35c40e8a996fd5e9db86c7b5ce8f36c3504bea69b110d35a79",
+    "manifestSha256": "27c245661b43431560b88ad76a2dc4251537fb7470089356f4edc6775de12b29",
+    "manifest": "/Volumes/NVME 4TB/builds/noko-slices/slots/evidence/e571bb0f9f6a.2loa999_/result.json",
+    "argv": [
+      "/Users/taco/gits/tacogips/noko/.raven/raven",
+      "quint",
+      "verify",
+      "tests/deskproof/handoff.qnt",
+      "--invariant",
+      "safe",
+      "--init",
+      "physicalInit"
+    ],
+    "toolSha256": "6dfcb23778358a2fa3c8edbe7ee96b3638016df957f896de544fe1acbafffbd9",
+    "toolInputsHash": "31e9a6f583cc931c0e041e160fd5c52423ef11a799cdbd980d01d75d559e9c6a",
+    "result": "failed",
+    "exit": 1,
+    "log": {
+      "length": 17611,
+      "path": "/Volumes/NVME 4TB/builds/noko-slices/slots/evidence/e571bb0f9f6a.2loa999_/output.log",
+      "sha256": "897d931a06be623a6d6cff755c10382769599667dfea52508d8f53769df11588"
+    }
+  },
+  "refutation": {
+    "evidenceKey": "0afaf32af3a33a46e4add5633f103ed70a0eea0f12c83c30584bb40aa88bc054",
+    "manifestSha256": "f2edc0b68464e25efb36404a4cf7f1d048d151173d63e0d5b1b8293148dd1269",
+    "manifest": "/Volumes/NVME 4TB/builds/noko-slices/slots/evidence/0afaf32af3a3.8wwzveh_/result.json",
+    "argv": [
+      "/Users/taco/gits/tacogips/noko/.raven/raven",
+      "quint",
+      "refute",
+      "/Volumes/NVME 4TB/builds/raven/noko-56eb72958994863e/native-proofs/historical-handoff.5JJBUivt/frozen/handoff.qnt",
+      "safe",
+      "--init",
+      "physicalInit",
+      "--step",
+      "step",
+      "--sim-samples",
+      "20000",
+      "--sim-steps",
+      "60",
+      "--seed",
+      "42"
+    ],
+    "toolSha256": "6dfcb23778358a2fa3c8edbe7ee96b3638016df957f896de544fe1acbafffbd9",
+    "toolInputsHash": "31e9a6f583cc931c0e041e160fd5c52423ef11a799cdbd980d01d75d559e9c6a",
+    "result": "passed",
+    "exit": 0,
+    "log": {
+      "length": 35110,
+      "path": "/Volumes/NVME 4TB/builds/noko-slices/slots/evidence/0afaf32af3a3.8wwzveh_/output.log",
+      "sha256": "d2d018be19eb4089c4fb9b9ecae44a402d32d79faa01e59252cbeb6784cbd713"
+    }
+  },
+  "reproduction": {
+    "evidenceKey": "16c2b681e8e4cada03d7fcf0996d7c37d0e4c3bae947b35178765ec3f77d7ee8",
+    "manifestSha256": "f01ad2b70333ab04d6eb01afdee6b7d159aaa2eaafc292d2cdd5d8d46b2c38f1",
+    "manifest": "/Volumes/NVME 4TB/builds/noko-slices/slots/evidence/16c2b681e8e4.19jdqd__/result.json",
+    "argv": [
+      "quint",
+      "test",
+      "/Volumes/NVME 4TB/builds/raven/noko-56eb72958994863e/native-proofs/historical-handoff.5JJBUivt/words/history.qnt",
+      "--match",
+      "^(physical|serial)_(preimage|prefix)$",
+      "--backend",
+      "rust",
+      "--seed=12345",
+      "--out-itf",
+      "/Volumes/NVME 4TB/builds/noko-slices/slots/evidence/16c2b681e8e4.19jdqd__/{test}.itf.json"
+    ],
+    "toolSha256": "1d4a83e1a13d6b13a35a8b51a952ab16419e372ee7c3507b69e869abd1b0d7aa",
+    "toolInputsHash": "31e9a6f583cc931c0e041e160fd5c52423ef11a799cdbd980d01d75d559e9c6a",
+    "result": "passed",
+    "exit": 0,
+    "log": {
+      "length": 192,
+      "path": "/Volumes/NVME 4TB/builds/noko-slices/slots/evidence/16c2b681e8e4.19jdqd__/output.log",
+      "sha256": "ab0ac3ff1b77808f28bf2ecd8c7976781471f594163a9438c80128d35c86cfa6"
+    }
+  },
+  "driver": "module history {\n  import handoff.* from \"../frozen/handoff\"\n  action settled = allocateTicket.then(review(B, \"Concurrent\")).then(launch(1, \"Concurrent\"))\n    .then(spawn).then(enterKey).then(frame(\"Prepare\", 1)).then(loss(\"expiry\"))\n    .then(observeChildFailure).expect(safe and s.childResult == s.childFailure)\n  action broken = write(\"broken\").expect(not(safe) and s.childResult != \"None\" and s.childResult != s.childFailure)\n  action firstStart = physicalInit.then(publishSuccessor(1)).then(takeExact(1,1)).then(settled)\n  action serialStart = physicalSerialInit.then(publishSuccessor(1)).then(takeExact(SERIAL_MAX,1)).then(settled)\n  run physical_preimage = firstStart\n  run physical_prefix = firstStart.then(broken)\n  run serial_preimage = serialStart\n  run serial_prefix = serialStart.then(broken)\n}\n",
+  "driverSha256": "8b8bb1bc16653f85dfcf44d610f5dcdb056e43ec28cdea60dae22a262feaaee0",
+  "traces": {
+    "preimage": {
+      "length": 20964,
+      "path": "/Volumes/NVME 4TB/builds/noko-slices/slots/evidence/16c2b681e8e4.19jdqd__/physical_preimage.itf.json",
+      "sha256": "dd7ac189dd161395101a7dcdb78abae07f9952948a9358a7599e0e015793bfc1"
+    },
+    "prefix": {
+      "length": 22865,
+      "path": "/Volumes/NVME 4TB/builds/noko-slices/slots/evidence/16c2b681e8e4.19jdqd__/physical_prefix.itf.json",
+      "sha256": "9a70d290a2c409704274eb368675d03799e551fa494cdae13c2b5ce4f21561bd"
+    }
+  },
+  "corrected": {
+    "commit": "18db90911d6f78f0cab015be5a8efefa55ef6288",
+    "sourceSha256": "07e0c0182b568cbb38bb85ec84c89028c91bec250709002443e9cb2a195924c3",
+    "trace": {
+      "length": 24001,
+      "path": "/Volumes/NVME 4TB/builds/noko-slices/slots/evidence/49603db96ed6.bry4096l/physical_expiry_pre_sync_regression_run.itf.json",
+      "sha256": "fa8126e6b73bc7271f72ee4ff8eb20a748c3fb0752eed0c6913c161293497b9d"
+    },
+    "reproduction": {
+      "evidenceKey": "49603db96ed615fb6bf0fe82a50c1b85db9f6dc5ccebaeb7c3abc147379a4b16",
+      "manifestSha256": "e0f7baf807453ce44052f3c1f29edf85889ad05320c8a99a37e8c6b9c45c259f",
+      "manifest": "/Volumes/NVME 4TB/builds/noko-slices/slots/evidence/49603db96ed6.bry4096l/result.json",
+      "argv": [
+        "quint",
+        "test",
+        "tests/deskproof/handoff.qnt",
+        "--match",
+        "_run$",
+        "--backend",
+        "rust",
+        "--seed=12345",
+        "--out-itf",
+        "/Volumes/NVME 4TB/builds/noko-slices/slots/evidence/49603db96ed6.bry4096l/{test}.itf.json"
+      ],
+      "toolSha256": "1d4a83e1a13d6b13a35a8b51a952ab16419e372ee7c3507b69e869abd1b0d7aa",
+      "toolInputsHash": "31e9a6f583cc931c0e041e160fd5c52423ef11a799cdbd980d01d75d559e9c6a",
+      "result": "passed",
+      "exit": 0,
+      "log": {
+        "length": 3454,
+        "path": "/Volumes/NVME 4TB/builds/noko-slices/slots/evidence/49603db96ed6.bry4096l/output.log",
+        "sha256": "883d38a032549249127437891dfc408b4eb459541c727ff36d9c5adbac035917"
+      }
+    },
+    "changedFields": {
+      "9": [
+        "s.childFailure"
+      ],
+      "10": [
+        "s.childFailure",
+        "s.childResult",
+        "last.result"
+      ],
+      "11": [
+        "s.childResult"
+      ]
+    },
+    "comparison": "All listed fields change from Indeterminate to AdmissionInterrupted. All other original fields agree in every state. The new history records Prepare from frame 8 and AdmissionInterrupted from expiry 9. prevFailure and prevResult equal the immediately preceding child fields, initially None. The typed preimage equals the first eleven states of the prefix. The prefix matches all twelve states of the original exhaustive log."
+  },
+  "files": {
+    "prefix.itf.json.baseline": "9a70d290a2c409704274eb368675d03799e551fa494cdae13c2b5ce4f21561bd",
+    "preimage.itf.json.baseline": "dd7ac189dd161395101a7dcdb78abae07f9952948a9358a7599e0e015793bfc1",
+    "prefix.log.baseline": "897d931a06be623a6d6cff755c10382769599667dfea52508d8f53769df11588",
+    "preimage.log.baseline": "ab0ac3ff1b77808f28bf2ecd8c7976781471f594163a9438c80128d35c86cfa6"
+  }
+}

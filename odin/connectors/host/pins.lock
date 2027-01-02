@@ -1,0 +1,16 @@
+# Immutable pin table of odin/connectors/host. Every line is checked against the
+# manifest recomputed from the linked sources, in the binary on use and independently by
+# tests/connectorhost/check.py. A mismatch refuses every operation. Update a line only
+# after reviewing the changed source. The gate prints the expected replacement lines.
+# The vendor line is checked against the gitlink revision of vendor/odin-pdf.
+# An old line keeps a stored slot readable. It cannot authorize execution.
+# When updating a pin line, retain the previous pin as an old line.
+vendor odin-pdf 23e50903416eb4a8b8ac2c85f95e26b5d1266c2e
+pin noko.document.detect 1 e5330ac8516ef3f34a87018c4d325c19aeea972f6437e5596f8fc74f944775b1
+pin noko.document.detect 2 843844b4c7d9742cc943a631cb01748e762698dd0de630210eba53225772b31e
+pin noko.document.convert 1 79a260eb969ed27b0403f434b9deee10d4917249a1dcbc370c7a5cf027547838
+pin noko.document.convert 2 8b0bac43d72088477702c7911b10c9681c29af0555a5662497fc99df9b0015fb
+pin noko.pdf.info 1 f80ca7ba4f298ff788ec3f3a15366290589e6a40b46cabdd46a054a0a9863afb
+pin noko.pdf.info 2 56d5019253de8ec117d6297ae47a694e76fd0bd7a7f170ffc09d0eef9ff49979
+old noko.pdf.info 1 c3b2be1e2e4474cfac536f61907de80286fad04cfe5912784075760cbf3b7eca
+old noko.pdf.info 2 cf9b3845f145524ac499524c6cbd8f4f6931745219165d35410f4801c956b448

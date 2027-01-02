@@ -1,0 +1,10 @@
+#!/bin/sh
+# Only Raven's child simulator gets this PATH. Restore the toolchain for
+# the actual command and for any grandchildren before entering the cache.
+set -eu
+export PATH="${NOKO_SIMULATION_PATH:?}"
+unset NOKO_SIMULATION_PATH
+case "$1" in
+  run|test) exec python3 -B scripts/migration/formal.py quint "$@" ;;
+  *) exec quint "$@" ;;
+esac

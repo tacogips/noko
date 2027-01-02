@@ -1,0 +1,46 @@
+{
+  "revision": "105cbf6375cb5d95984d3375bf573dd811905d43",
+  "responses": [
+    {
+      "argv": [
+        "--help"
+      ],
+      "sha256": "8b8b01182bb3faae6916ee37661eb65429cbf586af800dbd802c461b18c72a41"
+    },
+    {
+      "argv": [
+        "connector",
+        "list"
+      ],
+      "sha256": "6e78e5820a24f878ef1d9c9f1d97c836f5faf13ae03366fd87fcb33e25b55ace",
+      "stdout": "{\"schema\":\"noko.connector.list/1\",\"operations\":[{\"id\":\"noko.document.detect\",\"release\":1,\"schema\":1,\"effect\":\"read\",\"inputCeiling\":500000,\"outputCeiling\":256,\"pin\":\"e5330ac8516ef3f34a87018c4d325c19aeea972f6437e5596f8fc74f944775b1\",\"pinVerified\":true},{\"id\":\"noko.document.detect\",\"release\":2,\"schema\":1,\"effect\":\"read\",\"inputCeiling\":1000000,\"outputCeiling\":256,\"pin\":\"843844b4c7d9742cc943a631cb01748e762698dd0de630210eba53225772b31e\",\"pinVerified\":true},{\"id\":\"noko.document.convert\",\"release\":1,\"schema\":1,\"effect\":\"read\",\"inputCeiling\":500000,\"outputCeiling\":1000000,\"pin\":\"79a260eb969ed27b0403f434b9deee10d4917249a1dcbc370c7a5cf027547838\",\"pinVerified\":true},{\"id\":\"noko.document.convert\",\"release\":2,\"schema\":1,\"effect\":\"read\",\"inputCeiling\":1000000,\"outputCeiling\":1000000,\"pin\":\"8b0bac43d72088477702c7911b10c9681c29af0555a5662497fc99df9b0015fb\",\"pinVerified\":true},{\"id\":\"noko.pdf.info\",\"release\":1,\"schema\":1,\"effect\":\"read\",\"inputCeiling\":500000,\"outputCeiling\":256,\"pin\":\"c3b2be1e2e4474cfac536f61907de80286fad04cfe5912784075760cbf3b7eca\",\"pinVerified\":true},{\"id\":\"noko.pdf.info\",\"release\":2,\"schema\":1,\"effect\":\"read\",\"inputCeiling\":1000000,\"outputCeiling\":256,\"pin\":\"cf9b3845f145524ac499524c6cbd8f4f6931745219165d35410f4801c956b448\",\"pinVerified\":true}]}\n"
+    },
+    {
+      "argv": [
+        "connector",
+        "wrike",
+        "--help",
+        "--operations"
+      ],
+      "sha256": "28a3fcd779b1476eb2a89bb3e7cc7bb3bb73daddbfe45c3fb0021948642b2fff"
+    },
+    {
+      "argv": [
+        "connector",
+        "resend",
+        "--help",
+        "--operations"
+      ],
+      "sha256": "213adf6e710b5423ef3a2c7cd293fd0aa39a774f857be941aaf15a5cdde93388"
+    },
+    {
+      "argv": [
+        "connector",
+        "google-document-ocr",
+        "--help",
+        "--operations"
+      ],
+      "sha256": "44c9b5c526d91c53036628613b1d057212ec54fd8d67183bc28fd7abe789e27c"
+    }
+  ]
+}

@@ -1,9 +1,0 @@
-{
-  "id": "join",
-  "description": "Synthetic join.",
-  "executionBackend": "cursor-cli-agent",
-  "model": "auto",
-  "promptTemplate": "Return the synthetic result.",
-  "variables": {},
-  "agentSandbox": "read-only"
-}

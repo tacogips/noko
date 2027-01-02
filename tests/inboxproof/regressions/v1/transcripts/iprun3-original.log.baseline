@@ -1,0 +1,248 @@
+[INFO ] --- [2026-12-31 08:06:06] Starting test runner with 1 thread.
+[INFO ] --- [2026-12-31 08:06:06] The random seed sent to every test is: 435442589273459. Set with -define:ODIN_TEST_RANDOM_SEED=n.
+[INFO ] --- [2026-12-31 08:06:06] Memory tracking is enabled. Tests will log their memory usage if there's an issue.
+[INFO ] --- [2026-12-31 08:06:06] < Final Mem/ Total Mem> <  Peak Mem> (#Free/Alloc) :: [package.test_name]
+[INFO ] --- [2026-12-31 08:06:06] Test #0 main.inboxproof_itf_inventory changed state to Running.
+inboxproof inventory reply/named/race_run.itf.json 17
+inboxproof inventory reply/named/repair_run.itf.json 17
+inboxproof inventory reply/named/cancel_run.itf.json 14
+inboxproof inventory reply/named/lost_run.itf.json 16
+inboxproof inventory reply/named/prefix_run.itf.json 18
+inboxproof inventory reply/named/prune_run.itf.json 15
+inboxproof inventory reply/sim/0.itf.json 61
+inboxproof inventory reply/sim/1.itf.json 61
+inboxproof inventory reply/sim/2.itf.json 61
+inboxproof inventory reply/sim/3.itf.json 61
+inboxproof inventory reply/sim/4.itf.json 61
+inboxproof inventory reply/sim/5.itf.json 61
+inboxproof inventory reply/sim/6.itf.json 61
+inboxproof inventory reply/sim/7.itf.json 61
+inboxproof inventory reply/sim/8.itf.json 61
+inboxproof inventory reply/sim/9.itf.json 61
+inboxproof inventory reply/sim/10.itf.json 61
+inboxproof inventory reply/sim/11.itf.json 61
+inboxproof inventory reply/sim/12.itf.json 61
+inboxproof inventory reply/sim/13.itf.json 61
+inboxproof inventory reply/sim/14.itf.json 61
+inboxproof inventory reply/sim/15.itf.json 61
+inboxproof inventory reply/sim/16.itf.json 61
+inboxproof inventory reply/sim/17.itf.json 61
+inboxproof inventory reply/sim/18.itf.json 61
+inboxproof inventory reply/sim/19.itf.json 61
+inboxproof inventory reply/sim/20.itf.json 61
+inboxproof inventory reply/sim/21.itf.json 61
+inboxproof inventory reply/sim/22.itf.json 61
+inboxproof inventory reply/sim/23.itf.json 61
+inboxproof inventory reply/sim/24.itf.json 61
+inboxproof inventory reply/sim/25.itf.json 61
+inboxproof inventory reply/sim/26.itf.json 61
+inboxproof inventory reply/sim/27.itf.json 61
+inboxproof inventory reply/sim/28.itf.json 61
+inboxproof inventory reply/sim/29.itf.json 61
+inboxproof inventory reply/sim/30.itf.json 61
+inboxproof inventory reply/sim/31.itf.json 61
+inboxproof inventory reply/sim/32.itf.json 61
+inboxproof inventory reply/sim/33.itf.json 61
+inboxproof inventory reply/sim/34.itf.json 61
+inboxproof inventory reply/sim/35.itf.json 61
+inboxproof inventory reply/sim/36.itf.json 61
+inboxproof inventory reply/sim/37.itf.json 61
+inboxproof inventory reply/sim/38.itf.json 61
+inboxproof inventory reply/sim/39.itf.json 61
+inboxproof inventory reply/sim/40.itf.json 61
+inboxproof inventory reply/sim/41.itf.json 61
+inboxproof inventory reply/sim/42.itf.json 61
+inboxproof inventory reply/sim/43.itf.json 61
+inboxproof inventory reply/sim/44.itf.json 61
+inboxproof inventory reply/sim/45.itf.json 61
+inboxproof inventory reply/sim/46.itf.json 61
+inboxproof inventory reply/sim/47.itf.json 61
+inboxproof inventory reply/sim/48.itf.json 61
+inboxproof inventory reply/sim/49.itf.json 61
+inboxproof inventory reply/sim/50.itf.json 61
+inboxproof inventory reply/sim/51.itf.json 61
+inboxproof inventory reply/sim/52.itf.json 61
+inboxproof inventory reply/sim/53.itf.json 61
+inboxproof inventory reply/sim/54.itf.json 61
+inboxproof inventory reply/sim/55.itf.json 61
+inboxproof inventory reply/sim/56.itf.json 61
+inboxproof inventory reply/sim/57.itf.json 61
+inboxproof inventory reply/sim/58.itf.json 61
+inboxproof inventory reply/sim/59.itf.json 61
+inboxproof inventory reply/sim/60.itf.json 61
+inboxproof inventory reply/sim/61.itf.json 61
+inboxproof inventory reply/sim/62.itf.json 61
+inboxproof inventory reply/sim/63.itf.json 61
+inboxproof inventory reply/sim/64.itf.json 61
+inboxproof inventory reply/sim/65.itf.json 61
+inboxproof inventory reply/sim/66.itf.json 61
+inboxproof inventory reply/sim/67.itf.json 61
+inboxproof inventory reply/sim/68.itf.json 61
+inboxproof inventory reply/sim/69.itf.json 61
+inboxproof inventory reply/sim/70.itf.json 61
+inboxproof inventory reply/sim/71.itf.json 61
+inboxproof inventory reply/sim/72.itf.json 61
+inboxproof inventory reply/sim/73.itf.json 61
+inboxproof inventory reply/sim/74.itf.json 61
+inboxproof inventory reply/sim/75.itf.json 61
+inboxproof inventory reply/sim/76.itf.json 61
+inboxproof inventory reply/sim/77.itf.json 61
+inboxproof inventory reply/sim/78.itf.json 61
+inboxproof inventory reply/sim/79.itf.json 61
+inboxproof inventory reply/sim/80.itf.json 61
+inboxproof inventory reply/sim/81.itf.json 61
+inboxproof inventory reply/sim/82.itf.json 61
+inboxproof inventory reply/sim/83.itf.json 61
+inboxproof inventory reply/sim/84.itf.json 61
+inboxproof inventory reply/sim/85.itf.json 61
+inboxproof inventory reply/sim/86.itf.json 61
+inboxproof inventory reply/sim/87.itf.json 61
+inboxproof inventory reply/sim/88.itf.json 61
+inboxproof inventory reply/sim/89.itf.json 61
+inboxproof inventory reply/sim/90.itf.json 61
+inboxproof inventory reply/sim/91.itf.json 61
+inboxproof inventory reply/sim/92.itf.json 61
+inboxproof inventory reply/sim/93.itf.json 61
+inboxproof inventory reply/sim/94.itf.json 61
+inboxproof inventory reply/sim/95.itf.json 61
+inboxproof inventory reply/sim/96.itf.json 61
+inboxproof inventory reply/sim/97.itf.json 61
+inboxproof inventory reply/sim/98.itf.json 61
+inboxproof inventory reply/sim/99.itf.json 61
+inboxproof inventory relay/named/fragment_run.itf.json 21
+inboxproof inventory relay/named/pending_run.itf.json 24
+inboxproof inventory relay/named/promotion_run.itf.json 25
+inboxproof inventory relay/named/collision_run.itf.json 18
+inboxproof inventory relay/named/room_run.itf.json 6
+inboxproof inventory relay/sim/0.itf.json 61
+inboxproof inventory relay/sim/1.itf.json 61
+inboxproof inventory relay/sim/2.itf.json 61
+inboxproof inventory relay/sim/3.itf.json 61
+inboxproof inventory relay/sim/4.itf.json 61
+inboxproof inventory relay/sim/5.itf.json 61
+inboxproof inventory relay/sim/6.itf.json 61
+inboxproof inventory relay/sim/7.itf.json 61
+inboxproof inventory relay/sim/8.itf.json 61
+inboxproof inventory relay/sim/9.itf.json 61
+inboxproof inventory relay/sim/10.itf.json 61
+inboxproof inventory relay/sim/11.itf.json 61
+inboxproof inventory relay/sim/12.itf.json 61
+inboxproof inventory relay/sim/13.itf.json 61
+inboxproof inventory relay/sim/14.itf.json 61
+inboxproof inventory relay/sim/15.itf.json 61
+inboxproof inventory relay/sim/16.itf.json 61
+inboxproof inventory relay/sim/17.itf.json 61
+inboxproof inventory relay/sim/18.itf.json 61
+inboxproof inventory relay/sim/19.itf.json 61
+inboxproof inventory relay/sim/20.itf.json 61
+inboxproof inventory relay/sim/21.itf.json 61
+inboxproof inventory relay/sim/22.itf.json 61
+inboxproof inventory relay/sim/23.itf.json 61
+inboxproof inventory relay/sim/24.itf.json 61
+inboxproof inventory relay/sim/25.itf.json 61
+inboxproof inventory relay/sim/26.itf.json 61
+inboxproof inventory relay/sim/27.itf.json 61
+inboxproof inventory relay/sim/28.itf.json 61
+inboxproof inventory relay/sim/29.itf.json 61
+inboxproof inventory relay/sim/30.itf.json 61
+inboxproof inventory relay/sim/31.itf.json 61
+inboxproof inventory relay/sim/32.itf.json 61
+inboxproof inventory relay/sim/33.itf.json 61
+inboxproof inventory relay/sim/34.itf.json 61
+inboxproof inventory relay/sim/35.itf.json 61
+inboxproof inventory relay/sim/36.itf.json 61
+inboxproof inventory relay/sim/37.itf.json 61
+inboxproof inventory relay/sim/38.itf.json 61
+inboxproof inventory relay/sim/39.itf.json 61
+inboxproof inventory relay/sim/40.itf.json 61
+inboxproof inventory relay/sim/41.itf.json 61
+inboxproof inventory relay/sim/42.itf.json 61
+inboxproof inventory relay/sim/43.itf.json 61
+inboxproof inventory relay/sim/44.itf.json 61
+inboxproof inventory relay/sim/45.itf.json 61
+inboxproof inventory relay/sim/46.itf.json 61
+inboxproof inventory relay/sim/47.itf.json 61
+inboxproof inventory relay/sim/48.itf.json 61
+inboxproof inventory relay/sim/49.itf.json 61
+inboxproof inventory relay/sim/50.itf.json 61
+inboxproof inventory relay/sim/51.itf.json 61
+inboxproof inventory relay/sim/52.itf.json 61
+inboxproof inventory relay/sim/53.itf.json 61
+inboxproof inventory relay/sim/54.itf.json 61
+inboxproof inventory relay/sim/55.itf.json 61
+inboxproof inventory relay/sim/56.itf.json 61
+inboxproof inventory relay/sim/57.itf.json 61
+inboxproof inventory relay/sim/58.itf.json 61
+inboxproof inventory relay/sim/59.itf.json 61
+inboxproof inventory relay/sim/60.itf.json 61
+inboxproof inventory relay/sim/61.itf.json 61
+inboxproof inventory relay/sim/62.itf.json 61
+inboxproof inventory relay/sim/63.itf.json 61
+inboxproof inventory relay/sim/64.itf.json 61
+inboxproof inventory relay/sim/65.itf.json 61
+inboxproof inventory relay/sim/66.itf.json 61
+inboxproof inventory relay/sim/67.itf.json 61
+inboxproof inventory relay/sim/68.itf.json 61
+inboxproof inventory relay/sim/69.itf.json 61
+inboxproof inventory relay/sim/70.itf.json 61
+inboxproof inventory relay/sim/71.itf.json 61
+inboxproof inventory relay/sim/72.itf.json 61
+inboxproof inventory relay/sim/73.itf.json 61
+inboxproof inventory relay/sim/74.itf.json 61
+inboxproof inventory relay/sim/75.itf.json 61
+inboxproof inventory relay/sim/76.itf.json 61
+inboxproof inventory relay/sim/77.itf.json 61
+inboxproof inventory relay/sim/78.itf.json 61
+inboxproof inventory relay/sim/79.itf.json 61
+inboxproof inventory relay/sim/80.itf.json 61
+inboxproof inventory relay/sim/81.itf.json 61
+inboxproof inventory relay/sim/82.itf.json 61
+inboxproof inventory relay/sim/83.itf.json 61
+inboxproof inventory relay/sim/84.itf.json 61
+inboxproof inventory relay/sim/85.itf.json 61
+inboxproof inventory relay/sim/86.itf.json 61
+inboxproof inventory relay/sim/87.itf.json 61
+inboxproof inventory relay/sim/88.itf.json 61
+inboxproof inventory relay/sim/89.itf.json 61
+inboxproof inventory relay/sim/90.itf.json 61
+inboxproof inventory relay/sim/91.itf.json 61
+inboxproof inventory relay/sim/92.itf.json 61
+inboxproof inventory relay/sim/93.itf.json 61
+inboxproof inventory relay/sim/94.itf.json 61
+inboxproof inventory relay/sim/95.itf.json 61
+inboxproof inventory relay/sim/96.itf.json 61
+inboxproof inventory relay/sim/97.itf.json 61
+inboxproof inventory relay/sim/98.itf.json 61
+inboxproof inventory relay/sim/99.itf.json 61
+inboxproof inventory complete 211 12391
+[INFO ] --- [2026-12-31 08:06:06] Test #0 main.inboxproof_itf_inventory changed state to Successful.
+[INFO ] --- [2026-12-31 08:06:06] Test #1 main.inboxproof_itf_rejects_invalid_actions changed state to Running.
+[INFO ] --- [2026-12-31 08:06:06] Test #1 main.inboxproof_itf_rejects_invalid_actions changed state to Successful.
+
+Finished 2 tests in 407.146ms. All tests were successful.
+
+[INFO ] --- [2026-12-31 08:06:07] Starting test runner with 1 thread.
+[INFO ] --- [2026-12-31 08:06:07] The random seed sent to every test is: 435443253262750. Set with -define:ODIN_TEST_RANDOM_SEED=n.
+[INFO ] --- [2026-12-31 08:06:07] Memory tracking is enabled. Tests will log their memory usage if there's an issue.
+[INFO ] --- [2026-12-31 08:06:07] < Final Mem/ Total Mem> <  Peak Mem> (#Free/Alloc) :: [package.test_name]
+[INFO ] --- [2026-12-31 08:06:07] Test #0 main.inboxproof_replay changed state to Running.
+chat-test
+inboxproof replay reply/named/race_run.itf.json 17
+chat-test
+inboxproof replay reply/named/repair_run.itf.json 17
+chat-test
+inboxproof replay reply/named/cancel_run.itf.json 14
+chat-test
+inboxproof replay reply/named/lost_run.itf.json 16
+chat-test
+inboxproof replay reply/named/prefix_run.itf.json 18
+chat-test
+inboxproof replay reply/named/prune_run.itf.json 15
+chat-test
+[ERROR] --- [2026-12-31 08:06:09] [events_inboxproof_reply_observe_darwin_test.odin:286:inboxproof_reply_compare()] reply/sim/0.itf.json row 20 project field result expected "Uncertain" actual "Torn"
+[ERROR] --- [2026-12-31 08:06:09] [events_inboxproof_darwin_test.odin:372:inboxproof_replay()] inboxproof replay failed at reply/sim/0.itf.json
+[INFO ] --- [2026-12-31 08:06:09] Test #0 main.inboxproof_replay changed state to Failed.
+
+Finished 1 test in 2.458285s. The test failed.
+ - main.inboxproof_replay 	reply/sim/0.itf.json row 20 project field result expected "Uncertain" actual "Torn"
+

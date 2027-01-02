@@ -1,1 +1,0 @@
-root=${case_tmp} fixture=${fixture} home=${home} port=${port:api}

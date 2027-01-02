@@ -1,0 +1,173 @@
+package spec
+
+// Literal schema fields from the historical input_data table.
+INPUT_DATA :: []Model{
+	{"GAFunnelBreakdownInput", []Field{
+		{"breakdownDimension", "GADimensionInput"},
+		{"limit", "Int"},
+	}},
+	{"GAFunnelNextActionInput", []Field{
+		{"nextActionDimension", "GADimensionInput"},
+		{"limit", "Int"},
+	}},
+	{"GAFunnelReportRequestInput", []Field{
+		{"dateRanges", "[GADateRangeInput]"},
+		{"funnel", "JSON"},
+		{"funnelBreakdown", "GAFunnelBreakdownInput"},
+		{"funnelNextAction", "GAFunnelNextActionInput"},
+		{"funnelVisualizationType", "GAFunnelVisualizationType"},
+		{"segments", "JSON"},
+		{"dimensionFilter", "JSON"},
+		{"limit", "Int"},
+		{"returnPropertyQuota", "Boolean"},
+	}},
+	{"GAAudienceListQueryInput", []Field{
+		{"offset", "Int"},
+		{"limit", "Int"},
+	}},
+	{"GAReportTaskQueryInput", []Field{
+		{"offset", "Int"},
+		{"limit", "Int"},
+	}},
+	{"GADateRangeInput", []Field{
+		{"startDate", "String!"},
+		{"endDate", "String!"},
+		{"name", "String"},
+	}},
+	{"GADimensionInput", []Field{
+		{"name", "String!"},
+		{"dimensionExpression", "JSON"},
+	}},
+	{"GAMetricInput", []Field{
+		{"name", "String!"},
+		{"expression", "String"},
+		{"invisible", "Boolean"},
+	}},
+	{"GAMinuteRangeInput", []Field{
+		{"startMinutesAgo", "Int"},
+		{"endMinutesAgo", "Int"},
+		{"name", "String"},
+	}},
+	{"GAPivotInput", []Field{
+		{"fieldNames", "[String]!"},
+		{"orderBys", "JSON"},
+		{"offset", "Int"},
+		{"limit", "Int"},
+		{"metricAggregations", "[GAMetricAggregation]"},
+	}},
+	{"GAReportRequestInput", []Field{
+		{"dateRanges", "[GADateRangeInput]"},
+		{"dimensions", "[GADimensionInput]"},
+		{"metrics", "[GAMetricInput]"},
+		{"dimensionFilter", "JSON"},
+		{"metricFilter", "JSON"},
+		{"orderBys", "JSON"},
+		{"comparisons", "JSON"},
+		{"cohortSpec", "JSON"},
+		{"offset", "Int"},
+		{"limit", "Int"},
+		{"metricAggregations", "[GAMetricAggregation]"},
+		{"currencyCode", "String"},
+		{"keepEmptyRows", "Boolean"},
+		{"returnPropertyQuota", "Boolean"},
+	}},
+	{"GAPivotReportRequestInput", []Field{
+		{"dateRanges", "[GADateRangeInput]"},
+		{"dimensions", "[GADimensionInput]"},
+		{"metrics", "[GAMetricInput]"},
+		{"pivots", "[GAPivotInput]"},
+		{"dimensionFilter", "JSON"},
+		{"metricFilter", "JSON"},
+		{"comparisons", "JSON"},
+		{"cohortSpec", "JSON"},
+		{"currencyCode", "String"},
+		{"keepEmptyRows", "Boolean"},
+		{"returnPropertyQuota", "Boolean"},
+	}},
+	{"GABatchReportRequestInput", []Field{
+		{"requests", "[GAReportRequestInput]!"},
+	}},
+	{"GABatchPivotReportRequestInput", []Field{
+		{"requests", "[GAPivotReportRequestInput]!"},
+	}},
+	{"GARealtimeReportRequestInput", []Field{
+		{"dimensions", "[GADimensionInput]"},
+		{"metrics", "[GAMetricInput]"},
+		{"minuteRanges", "[GAMinuteRangeInput]"},
+		{"dimensionFilter", "JSON"},
+		{"metricFilter", "JSON"},
+		{"orderBys", "JSON"},
+		{"limit", "Int"},
+		{"metricAggregations", "[GAMetricAggregation]"},
+		{"returnPropertyQuota", "Boolean"},
+	}},
+	{"GACompatibilityRequestInput", []Field{
+		{"dimensions", "[GADimensionInput]"},
+		{"metrics", "[GAMetricInput]"},
+		{"dimensionFilter", "JSON"},
+		{"metricFilter", "JSON"},
+		{"compatibilityFilter", "GACompatibilityFilter"},
+	}},
+	{"GAAudienceExportQueryInput", []Field{
+		{"offset", "Int"},
+		{"limit", "Int"},
+	}},
+	{"GAAccessDateRangeInput", []Field{
+		{"startDate", "String!"},
+		{"endDate", "String!"},
+	}},
+	{"GAAccessDimensionInput", []Field{
+		{"dimensionName", "String!"},
+	}},
+	{"GAAccessMetricInput", []Field{
+		{"metricName", "String!"},
+	}},
+	{"GAAccessReportRequestInput", []Field{
+		{"dateRanges", "[GAAccessDateRangeInput]"},
+		{"dimensions", "[GAAccessDimensionInput]"},
+		{"metrics", "[GAAccessMetricInput]"},
+		{"dimensionFilter", "JSON"},
+		{"metricFilter", "JSON"},
+		{"orderBys", "JSON"},
+		{"offset", "Int"},
+		{"limit", "Int"},
+		{"timeZone", "String"},
+		{"expandGroups", "Boolean"},
+		{"includeAllUsers", "Boolean"},
+		{"returnEntityQuota", "Boolean"},
+	}},
+	{"GAChangeHistorySearchInput", []Field{
+		{"property", "String"},
+		{"resourceType", "[GAChangeHistoryResourceType]"},
+		{"action", "[GAChangeHistoryAction]"},
+		{"actorEmail", "[String]"},
+		{"earliestChangeTime", "String"},
+		{"latestChangeTime", "String"},
+		{"pageSize", "Int"},
+		{"pageToken", "String"},
+	}},
+}
+
+INPUT_ENUMS :: []Model{
+	{"GAFunnelVisualizationType", []Field{{"FUNNEL_VISUALIZATION_TYPE_UNSPECIFIED", ""}, {"STANDARD_FUNNEL", ""}, {"TRENDED_FUNNEL", ""}}},
+	{"GAMetricAggregation", []Field{{"METRIC_AGGREGATION_UNSPECIFIED", ""}, {"TOTAL", ""}, {"MINIMUM", ""}, {"MAXIMUM", ""}, {"COUNT", ""}}},
+	{"GACompatibilityFilter", []Field{{"COMPATIBILITY_UNSPECIFIED", ""}, {"COMPATIBLE", ""}, {"INCOMPATIBLE", ""}}},
+	{"GAChangeHistoryAction", []Field{{"ACTION_TYPE_UNSPECIFIED", ""}, {"CREATED", ""}, {"UPDATED", ""}, {"DELETED", ""}}},
+	{"GAChangeHistoryResourceType", []Field{{"CHANGE_HISTORY_RESOURCE_TYPE_UNSPECIFIED", ""}, {"ACCOUNT", ""}, {"PROPERTY", ""}, {"FIREBASE_LINK", ""}, {"GOOGLE_ADS_LINK", ""}, {"GOOGLE_SIGNALS_SETTINGS", ""}, {"CONVERSION_EVENT", ""}, {"MEASUREMENT_PROTOCOL_SECRET", ""}, {"CUSTOM_DIMENSION", ""}, {"CUSTOM_METRIC", ""}, {"DATA_RETENTION_SETTINGS", ""}, {"DISPLAY_VIDEO_360_ADVERTISER_LINK", ""}, {"DISPLAY_VIDEO_360_ADVERTISER_LINK_PROPOSAL", ""}, {"DATA_STREAM", ""}, {"ATTRIBUTION_SETTINGS", ""}}},
+}
+
+REPORT_INPUTS :: [?]Field{
+	{"gaRunFunnelReport", "GAFunnelReportRequestInput"},
+	{"gaQueryAudienceList", "GAAudienceListQueryInput"},
+	{"gaQueryReportTask", "GAReportTaskQueryInput"},
+	{"gaRunReport", "GAReportRequestInput"},
+	{"gaBatchRunReports", "GABatchReportRequestInput"},
+	{"gaRunPivotReport", "GAPivotReportRequestInput"},
+	{"gaBatchRunPivotReports", "GABatchPivotReportRequestInput"},
+	{"gaRunRealtimeReport", "GARealtimeReportRequestInput"},
+	{"gaCheckCompatibility", "GACompatibilityRequestInput"},
+	{"gaQueryAudienceExport", "GAAudienceExportQueryInput"},
+	{"gaRunAccountAccessReport", "GAAccessReportRequestInput"},
+	{"gaSearchChangeHistoryEvents", "GAChangeHistorySearchInput"},
+	{"gaRunPropertyAccessReport", "GAAccessReportRequestInput"},
+}

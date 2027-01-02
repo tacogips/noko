@@ -1,0 +1,1946 @@
+import WrikeDocument
+
+/-!
+For the concrete saved-read upstream U, every D U v s r and scalar codec e
+satisfy the following at the return from reader.direct, with successful
+document concatenation and storage:
+
+* AtomsOK e r gives bytes b with buildVars U e r = some b and
+  varImage e r = some b, and 0 < b.length ≤ 65536. The document witness
+  from generatedDocumentImage uses the same request and s.fields.
+* CallsFail e r gives buildVars U e r = none and varImage e r = none.
+* An invalid direct guard gives buildVars U e r = none even outside D.
+
+The scalar codec records whole results of individual marshal calls. The
+theorems concern framing, not the spelling or success of core json.marshal.
+-/
+
+namespace WrikeVariables
+
+open WrikeDocument
+
+inductive Kind where
+  | invalid | account | folder | project | space | task | attachment | group
+  deriving DecidableEq, BEq
+
+inductive Operand where
+  | tenant | folder | project | space | task | id | pageSize | cursor | destination | sinkGrant
+  deriving DecidableEq
+
+structure Options where
+  seen : Operand → Bool
+  value : Operand → Bytes
+
+-- This is the zero-filter request projection. Public req.valid has additional
+-- checks for nonzero filters, which are outside the saved-read constructor.
+structure R where
+  kind : Kind
+  id : Bytes
+  size : Int
+  cursor : Bytes
+  destination : Bytes
+
+structure Inputs (V : Type) where
+  -- Version/account, containment scan, remaining CLI parsing and options.
+  selectRest : View V → Option (Parsed Options)
+  parseUInt10 : Bytes → Option UInt64
+  utf8Valid : Bytes → Bool
+
+private def listing : ReadOp → Bool
+  | .tasksList | .foldersList | .attachmentsList => true
+  | _ => false
+
+private def validTarget : ReadOp → Kind → Bool
+  | .tasksList, .folder => true
+  | .tasksList, .project => true
+  | .tasksList, .space => true
+  | .tasksList, .account => true
+  | .foldersList, .folder => true
+  | .foldersList, .space => true
+  | .foldersList, .account => true
+  | .attachmentsList, .folder => true
+  | .attachmentsList, .project => true
+  | .attachmentsList, .task => true
+  | .attachmentsList, .account => true
+  | .tasksGet, .task => true
+  | .foldersGet, .folder => true
+  | .attachmentsGet, .attachment => true
+  | .attachmentsDownload, .attachment => true
+  | _, _ => false
+
+private def scopeOptions : List (Operand × Kind) :=
+  [(.tenant, .account), (.folder, .folder), (.project, .project), (.space, .space), (.task, .task)]
+
+private def scopeLoop (o : Options) :
+    List (Operand × Kind) → Kind × Bytes → Option (Kind × Bytes)
+  | [], target => some target
+  | (option, kind) :: rest, target =>
+    if o.seen option then
+      if target.1 == .invalid then scopeLoop o rest (kind, o.value option) else none
+    else scopeLoop o rest target
+
+private def singletonKind : Option ReadOp → Kind
+  | some .tasksGet => .task
+  | some .foldersGet => .folder
+  | some .attachmentsGet | some .attachmentsDownload => .attachment
+  | _ => .invalid
+
+private def requestRest (parseUInt10 : Bytes → Option UInt64) (s : Selection Options) :
+    Option R := do
+  let o := s.parsed.tail
+  let target ←
+    if (s.parsed.readerOp.map listing).getD false then do
+      let target ← scopeLoop o scopeOptions (.invalid, [])
+      if o.seen .id then none else some target
+    else if scopeOptions.any (fun p => o.seen p.1) then none
+    else some (singletonKind s.parsed.readerOp, o.value .id)
+  let size ← if o.seen .pageSize then do
+    let n ← parseUInt10 (o.value .pageSize)
+    if 1 ≤ n.toNat ∧ n.toNat ≤ 1000 then some (Int.ofNat n.toNat) else none
+  else some (0 : Int)
+  some ⟨target.1, target.2, size, o.value .cursor, o.value .destination⟩
+
+private def idByte (c : UInt8) : Bool :=
+  decide ((97 ≤ c.toNat ∧ c.toNat ≤ 122) ∨
+    (65 ≤ c.toNat ∧ c.toNat ≤ 90) ∨ (48 ≤ c.toNat ∧ c.toNat ≤ 57) ∨
+    c.toNat = 45 ∨ c.toNat = 95)
+
+private def identifier (b : Bytes) : Bool :=
+  decide (b ≠ [] ∧ b.length ≤ 512) && b.all idByte
+
+private def text (utf8Valid : Bytes → Bool) (limit : Nat) (b : Bytes) : Bool :=
+  decide (b.length ≤ limit) && ((b.isEmpty || utf8Valid b) &&
+    b.all (fun c => decide (32 ≤ c.toNat ∧ c.toNat ≠ 127)))
+
+private def component (b : Bytes) : Bool :=
+  decide (b ≠ [] ∧ b.length ≤ 255 ∧ b ≠ [46] ∧ b ≠ [46, 46])
+
+-- Each component is accumulated in reverse. Only length and the two
+-- sequences consisting of dots are tested, so this preserves the check.
+private def components : Bytes → Bytes → Bool
+  | [], part => component part
+  | c :: rest, part =>
+    if c == 47 then component part && components rest []
+    else components rest (c :: part)
+
+private def safePath (utf8Valid : Bytes → Bool) (b : Bytes) : Bool :=
+  decide (2 ≤ b.length) && (text utf8Valid 1000 b &&
+    match b with
+    | [] => false
+    | c :: rest => (c == 47) && components rest [])
+
+private def paging (op : ReadOp) (t : R) : Prop :=
+  if op = .tasksList then 0 ≤ t.size ∧ t.size ≤ 1000
+  else t.size = 0 ∧ t.cursor = []
+
+private instance (op : ReadOp) (t : R) : Decidable (paging op t) := by
+  unfold paging
+  split <;> infer_instance
+
+private def requestValidRest (utf8Valid : Bytes → Bool) (r : Request R) : Bool :=
+  match r.readerOp with
+  | none => false
+  | some op =>
+    decide (validTarget op r.tail.kind = true ∧ identifier r.tail.id = true ∧
+      (r.tail.destination ≠ [] ↔ op = .attachmentsDownload) ∧
+      text utf8Valid 4096 r.tail.cursor = true ∧ paging op r.tail)
+
+private def sinkValid (utf8Valid : Bytes → Bool) (s : Selection Options) (r : Request R) : Bool :=
+  let destination := r.tail.destination
+  let o := s.parsed.tail
+  decide (destination ≠ [] ↔ o.seen .sinkGrant = true) &&
+    (destination.isEmpty || (decide (destination = o.value .sinkGrant) && safePath utf8Valid destination))
+
+private def allowedOperand (o : Options) (key : Operand) : Bool :=
+  let b := o.value key
+  if o.seen key then decide (b ≠ [] ∧ b.length ≤ 4096) else b.isEmpty
+
+private def readOptions (op : ReadOp) (o : Options) : Bool :=
+  let scopes := scopeOptions.filter (fun p => o.seen p.1)
+  let keys := scopeOptions.map Prod.fst ++ [.id, .pageSize, .cursor, .destination, .sinkGrant]
+  keys.all (allowedOperand o) &&
+    (if listing op then
+      decide (scopes.length = 1) && !o.seen .id && scopes.all (fun p => validTarget op p.2)
+    else o.seen .id && scopes.isEmpty) &&
+    (decide (op = .attachmentsDownload) == o.seen .destination) &&
+    (o.seen .destination == o.seen .sinkGrant) &&
+    (decide (op = .tasksList) || (!o.seen .pageSize && !o.seen .cursor))
+
+def upstream (u : Inputs V) : Upstream V Options R where
+  selectRest := fun v => do
+    let parsed ← u.selectRest v
+    if parsed.isRead then do
+      let op ← parsed.readerOp
+      if readOptions op parsed.tail then some parsed else none
+    else some parsed
+  requestRest := requestRest u.parseUInt10
+  requestValidRest := requestValidRest u.utf8Valid
+  sinkValid := sinkValid u.utf8Valid
+
+structure Codec where
+  str : Bytes → Option Bytes
+  num : Int → Option Bytes
+
+private def StringOK (e : Codec) (x : Bytes) : Prop :=
+  ∃ b, e.str x = some b ∧ b.length ≤ 2 + 6 * x.length
+
+private def NumberOK (e : Codec) (n : Int) : Prop :=
+  ∃ b, e.num n = some b ∧ 1 ≤ b.length ∧ b.length ≤ 4
+
+def AtomsOK (e : Codec) (r : Request R) : Prop :=
+  StringOK e r.tail.id ∧
+  (0 < r.tail.size → NumberOK e r.tail.size) ∧
+  (r.tail.cursor ≠ [] → StringOK e r.tail.cursor) ∧
+  (r.tail.destination ≠ [] → StringOK e r.tail.destination)
+
+def CallsFail (e : Codec) (r : Request R) : Prop :=
+  e.str r.tail.id = none ∨
+  (0 < r.tail.size ∧ e.num r.tail.size = none) ∨
+  (r.tail.cursor ≠ [] ∧ e.str r.tail.cursor = none) ∨
+  (r.tail.destination ≠ [] ∧ e.str r.tail.destination = none)
+
+-- Only fixed ASCII literals use this checked conversion. Input is already bytes.
+private def literal (s : String) : Bytes :=
+  s.toList.map (fun c => if c.toNat < 128 then UInt8.ofNat c.toNat else 0)
+
+/-! Ordered reference continuation. Each instruction is one source write,
+one marshal followed by its writes, or the early unknown-target return. -/
+
+inductive Write where
+  | raw (bytes : Bytes)
+  | str (name : String) (value : Bytes) (comma : Bool)
+  | size (value : Int)
+  | abort
+
+private def scopeKey : Kind → Option String
+  | .account => some "accountId"
+  | .folder => some "folderId"
+  | .project => some "projectId"
+  | .space => some "spaceId"
+  | .task => some "taskId"
+  | _ => none
+
+private def pageWrites (t : R) : List Write :=
+  if 0 < t.size ∨ t.cursor ≠ [] then
+    [.raw (literal ",\"page\":{")] ++
+    (if 0 < t.size then [.size t.size] else []) ++
+    (if t.cursor ≠ [] then [.str "nextPageToken" t.cursor (decide (0 < t.size))] else []) ++
+    [.raw (literal "}")]
+  else []
+
+private def program (op : ReadOp) (t : R) : List Write :=
+  [.raw (literal "{")] ++
+  (if listing op then
+    match scopeKey t.kind with
+    | none => [.abort]
+    | some key => [.raw (literal "\"scope\":{"), .str key t.id false, .raw (literal "}")] ++
+        pageWrites t
+  else [.str "id" t.id false] ++
+    (if t.destination ≠ [] then [.str "destination" t.destination true] else [])) ++
+  [.raw (literal "}")]
+
+private def parts (e : Codec) : Write → Option (List Bytes)
+  | .raw b => some [b]
+  | .str key x comma => do
+    let b ← e.str x
+    some ((if comma then [literal ","] else []) ++
+      [literal "\"", literal key, literal "\":", b])
+  | .size n => do
+    let b ← e.num n
+    some [literal "\"pageSize\":", b]
+  | .abort => none
+
+structure Buffer where
+  data : Bytes
+  failed : Bool
+
+-- The predicate models append success after the capacity check, using the
+-- contents before the individual append and its requested part.
+abbrev Append := Bytes → Bytes → Bool
+
+private def cap : Nat := 16777216
+
+private def putPart (appendOK : Append) (b : Buffer) (p : Bytes) : Buffer :=
+  if b.failed then b
+  else if cap - b.data.length < p.length then {b with failed := true}
+  else if appendOK b.data p then ⟨b.data ++ p, false⟩
+  else {b with failed := true}
+
+private def putParts (appendOK : Append) (b : Buffer) : List Bytes → Buffer
+  | [] => b
+  | p :: ps => putParts appendOK (putPart appendOK b p) ps
+
+private def run (e : Codec) (appendOK : Append) (b : Buffer) : List Write → Option Buffer
+  | [] => some b
+  | w :: ws =>
+    match parts e w with
+    | some ps => run e appendOK (putParts appendOK b ps) ws
+    | none =>
+      match w with
+      | .str _ _ _ => run e appendOK {b with failed := true} ws
+      | _ => none
+
+private theorem runParts (e : Codec) (appendOK : Append) (b : Buffer)
+    (w : Write) (ws : List Write) (ps : List Bytes) (encoded : parts e w = some ps) :
+    run e appendOK b (w :: ws) = run e appendOK (putParts appendOK b ps) ws := by
+  cases w <;> simp only [run, encoded] <;> rfl
+
+-- None encodes the early empty pair and false. Some preserves the actual
+-- document and available buffer view even if the final success bit is false.
+def directRun (u : Inputs V) (e : Codec) (appendOK : Append) (r : Request R)
+    (document : Option Bytes) : Option (Bytes × Buffer) := do
+  let op ← validRead (upstream u) r
+  let doc ← document
+  let b ← run e appendOK ⟨[], false⟩ (program op r.tail)
+  some (doc, b)
+
+private def bufferResult : Option Buffer → Option Bytes
+  | none => none
+  | some b => if b.failed then none else some b.data
+
+private def storageOK : Append := fun _ _ => true
+
+def buildVars (u : Inputs V) (e : Codec) (r : Request R) : Option Bytes :=
+  bufferResult ((directRun u e storageOK r (some [])).map Prod.snd)
+
+/-! Independent image. The scope prefixes are complete literals. The four
+page layouts and the destination layout concatenate whole scalar results. -/
+
+private def pageImage (e : Codec) (t : R) : Option Bytes :=
+  if 0 < t.size then
+    if t.cursor = [] then do
+      let n ← e.num t.size
+      some (literal ",\"page\":{\"pageSize\":" ++ n ++ literal "}")
+    else do
+      let n ← e.num t.size
+      let c ← e.str t.cursor
+      some (literal ",\"page\":{\"pageSize\":" ++ n ++ literal ",\"nextPageToken\":" ++ c ++ literal "}")
+  else if t.cursor = [] then some []
+  else do
+    let c ← e.str t.cursor
+    some (literal ",\"page\":{\"nextPageToken\":" ++ c ++ literal "}")
+
+private def listImage (e : Codec) (t : R) (opening : Bytes) (page : Option Bytes) : Option Bytes := do
+  let i ← e.str t.id
+  let p ← page
+  some (opening ++ i ++ literal "}" ++ p ++ literal "}")
+
+private def getImage (e : Codec) (t : R) : Option Bytes := do
+  let i ← e.str t.id
+  some (literal "{\"id\":" ++ i ++ literal "}")
+
+private def downloadImage (e : Codec) (t : R) : Option Bytes := do
+  let i ← e.str t.id
+  let d ← e.str t.destination
+  some (literal "{\"id\":" ++ i ++ literal ",\"destination\":" ++ d ++ literal "}")
+
+def varImage (e : Codec) (r : Request R) : Option Bytes :=
+  let t := r.tail
+  match r.readerOp with
+  | some .tasksList =>
+    match t.kind with
+    | .account => listImage e t (literal "{\"scope\":{\"accountId\":") (pageImage e t)
+    | .folder => listImage e t (literal "{\"scope\":{\"folderId\":") (pageImage e t)
+    | .project => listImage e t (literal "{\"scope\":{\"projectId\":") (pageImage e t)
+    | .space => listImage e t (literal "{\"scope\":{\"spaceId\":") (pageImage e t)
+    | _ => none
+  | some .foldersList =>
+    match t.kind with
+    | .account => listImage e t (literal "{\"scope\":{\"accountId\":") (some [])
+    | .folder => listImage e t (literal "{\"scope\":{\"folderId\":") (some [])
+    | .space => listImage e t (literal "{\"scope\":{\"spaceId\":") (some [])
+    | _ => none
+  | some .attachmentsList =>
+    match t.kind with
+    | .account => listImage e t (literal "{\"scope\":{\"accountId\":") (some [])
+    | .folder => listImage e t (literal "{\"scope\":{\"folderId\":") (some [])
+    | .project => listImage e t (literal "{\"scope\":{\"projectId\":") (some [])
+    | .task => listImage e t (literal "{\"scope\":{\"taskId\":") (some [])
+    | _ => none
+  | some .tasksGet => getImage e t
+  | some .foldersGet => getImage e t
+  | some .attachmentsGet => getImage e t
+  | some .attachmentsDownload => downloadImage e t
+  | none => none
+
+private def concatParts : List Bytes → Bytes
+  | [] => []
+  | p :: ps => p ++ concatParts ps
+
+-- Summarize only the ordered writer's marshal results. This intermediate
+-- calculation has no knowledge of operations or any image literals.
+private def materialize (e : Codec) : List Write → Option Bytes
+  | [] => some []
+  | w :: ws => do
+    let ps ← parts e w
+    let rest ← materialize e ws
+    some (concatParts ps ++ rest)
+
+private theorem materializeAppend (e : Codec) (xs ys : List Write) :
+    materialize e (xs ++ ys) =
+      (do
+        let x ← materialize e xs
+        let y ← materialize e ys
+        some (x ++ y)) := by
+  induction xs with
+  | nil => cases h : materialize e ys <;> simp [materialize, h]
+  | cons w ws ih =>
+    cases p : parts e w <;> cases x : materialize e ws <;> cases y : materialize e ys <;>
+      simp [materialize, p, x, y, ih, List.append_assoc]
+
+private theorem cleanParts (start : Bytes) (ps : List Bytes)
+    (bound : start.length + (concatParts ps).length ≤ cap) :
+    putParts storageOK ⟨start, false⟩ ps = ⟨start ++ concatParts ps, false⟩ := by
+  induction ps generalizing start with
+  | nil => simp [putParts, concatParts]
+  | cons p ps ih =>
+    have sum : start.length + (p.length + (concatParts ps).length) ≤ cap := by
+      simpa only [concatParts, List.length_append] using bound
+    have beforeSubtract : start.length ≤ cap := by omega
+    have fits : ¬ cap - start.length < p.length := by omega
+    have beforeAppend : (start ++ p).length + (concatParts ps).length ≤ cap := by
+      simp only [List.length_append]
+      omega
+    have step : putPart storageOK ⟨start, false⟩ p = ⟨start ++ p, false⟩ := by
+      simp [putPart, fits, storageOK]
+    rw [putParts, step, ih (start ++ p) beforeAppend] <;>
+      simp only [concatParts, List.append_assoc]
+
+private theorem cleanRun (e : Codec) (ws : List Write) (start out : Bytes)
+    (encoded : materialize e ws = some out) (bound : start.length + out.length ≤ cap) :
+    run e storageOK ⟨start, false⟩ ws = some ⟨start ++ out, false⟩ := by
+  induction ws generalizing start out with
+  | nil =>
+    have h : ([] : Bytes) = out := by simpa [materialize] using encoded
+    subst out
+    simp [run]
+  | cons w ws ih =>
+    cases hp : parts e w with
+    | none => simp [materialize, hp] at encoded
+    | some ps =>
+      cases ht : materialize e ws with
+      | none => simp [materialize, hp, ht] at encoded
+      | some tail =>
+        have h : concatParts ps ++ tail = out := by
+          simpa [materialize, hp, ht] using encoded
+        subst out
+        have sum : start.length + ((concatParts ps).length + tail.length) ≤ cap := by
+          simpa only [List.length_append] using bound
+        have front : start.length + (concatParts ps).length ≤ cap := by omega
+        have rest : (start ++ concatParts ps).length + tail.length ≤ cap := by
+          simp only [List.length_append]
+          omega
+        rw [runParts e storageOK _ w ws ps hp, cleanParts start ps front,
+          ih (start ++ concatParts ps) tail ht rest] <;> simp only [List.append_assoc]
+
+private theorem failedParts (appendOK : Append) (b : Buffer) (ps : List Bytes)
+    (failed : b.failed = true) : putParts appendOK b ps = b := by
+  induction ps with
+  | nil => rfl
+  | cons p ps ih => simpa [putParts, putPart, failed] using ih
+
+private theorem failedRun (e : Codec) (appendOK : Append) (ws : List Write) (b : Buffer)
+    (failed : b.failed = true) : bufferResult (run e appendOK b ws) = none := by
+  induction ws generalizing b with
+  | nil => simp [run, bufferResult, failed]
+  | cons w ws ih =>
+    cases hp : parts e w with
+    | some ps =>
+      rw [runParts e appendOK b w ws ps hp, failedParts appendOK b ps failed]
+      exact ih b failed
+    | none =>
+      cases w <;> simp only [run, hp, bufferResult]
+      exact ih {b with failed := true} rfl
+
+private theorem missingRun (e : Codec) (appendOK : Append) (ws : List Write) (b : Buffer)
+    (missing : materialize e ws = none) :
+    bufferResult (run e appendOK b ws) = none := by
+  induction ws generalizing b with
+  | nil => simp [materialize] at missing
+  | cons w ws ih =>
+    cases hp : parts e w with
+    | none =>
+      cases w <;> simp only [run, hp, bufferResult]
+      exact failedRun e appendOK ws {b with failed := true} rfl
+    | some ps =>
+      have tail : materialize e ws = none := by
+        cases ht : materialize e ws with
+        | none => rfl
+        | some tail => simp [materialize, hp, ht] at missing
+      rw [runParts e appendOK b w ws ps hp]
+      exact ih (putParts appendOK b ps) tail
+
+-- A successful upstream gives the real guard and sink check on the very
+-- request returned by operands.direct_request.
+private theorem savedGuard {u : Inputs V} {v : View V} {s : Selection Options} {r : Request R}
+    (saved : D (upstream u) v s r) :
+    ∃ op, validRead (upstream u) r = some op ∧ r.readerOp = some op ∧
+      requestValidRest u.utf8Valid r = true ∧ sinkValid u.utf8Valid s r = true := by
+  obtain ⟨_, read, built⟩ := saved
+  cases tail : (upstream u).requestRest s with
+  | none => simp [directRequest, read, tail] at built
+  | some t =>
+    let candidate : Request R := ⟨s.parsed.readerOp, t⟩
+    have result : (validRead (upstream u) candidate >>= fun _ =>
+        if (upstream u).sinkValid s candidate then some candidate else none) = some r := by
+      simpa [directRequest, read, tail, candidate] using built
+    cases guard : validRead (upstream u) candidate with
+    | none => simp [guard] at result
+    | some op =>
+      cases sink : (upstream u).sinkValid s candidate with
+      | false => simp [guard, sink] at result
+      | true =>
+        have eq : candidate = r := by simpa [guard, sink] using result
+        subst r
+        change sinkValid u.utf8Valid s candidate = true at sink
+        cases valid : requestValidRest u.utf8Valid candidate with
+        | false =>
+          change (if requestValidRest u.utf8Valid candidate then candidate.readerOp else none) =
+            some op at guard
+          simp [valid] at guard
+        | true =>
+          have opEq : candidate.readerOp = some op := by
+            change (if requestValidRest u.utf8Valid candidate then candidate.readerOp else none) =
+              some op at guard
+            simpa [valid] using guard
+          exact ⟨op, guard, opEq, rfl, sink⟩
+
+private structure Facts (op : ReadOp) (t : R) : Prop where
+  target : validTarget op t.kind = true
+  idPresent : t.id ≠ []
+  idBound : t.id.length ≤ 512
+  cursorBound : t.cursor.length ≤ 4096
+  destinationBound : t.destination.length ≤ 1000
+  destinationPresent : t.destination ≠ [] ↔ op = .attachmentsDownload
+  page : paging op t
+
+private theorem savedFacts {u : Inputs V} {s : Selection Options} {r : Request R} {op : ReadOp}
+    (operation : r.readerOp = some op) (valid : requestValidRest u.utf8Valid r = true)
+    (sink : sinkValid u.utf8Valid s r = true) : Facts op r.tail := by
+  have checked : validTarget op r.tail.kind = true ∧ identifier r.tail.id = true ∧
+      (r.tail.destination ≠ [] ↔ op = .attachmentsDownload) ∧
+      text u.utf8Valid 4096 r.tail.cursor = true ∧ paging op r.tail := by
+    simpa only [requestValidRest, operation, decide_eq_true_eq] using valid
+  obtain ⟨target, id, destination, cursor, page⟩ := checked
+  have idFacts : r.tail.id ≠ [] ∧ r.tail.id.length ≤ 512 := by
+    simp only [identifier, Bool.and_eq_true, decide_eq_true_eq] at id
+    exact id.1
+  have cursorBound : r.tail.cursor.length ≤ 4096 := by
+    simp only [text, Bool.and_eq_true, decide_eq_true_eq] at cursor
+    exact cursor.1
+  have destBound : r.tail.destination.length ≤ 1000 := by
+    cases bytes : r.tail.destination with
+    | nil => simp
+    | cons c rest =>
+      have matchesPath : (decide ((c :: rest) = s.parsed.tail.value .sinkGrant) &&
+          safePath u.utf8Valid (c :: rest)) = true := by
+        simp only [sinkValid, Bool.and_eq_true] at sink
+        simpa [bytes] using sink.2
+      have path : safePath u.utf8Valid (c :: rest) = true := by
+        simp only [Bool.and_eq_true] at matchesPath
+        exact matchesPath.2
+      simp only [safePath, text, Bool.and_eq_true, decide_eq_true_eq] at path
+      exact path.2.1.1
+  exact ⟨target, idFacts.1, idFacts.2, cursorBound, destBound, destination, page⟩
+
+private theorem noPage {op : ReadOp} {t : R} (h : Facts op t) (other : op ≠ .tasksList) :
+    t.size = 0 ∧ t.cursor = [] := by
+  simpa [paging, other] using h.page
+
+private theorem noDestination {op : ReadOp} {t : R} (h : Facts op t)
+    (other : op ≠ .attachmentsDownload) : t.destination = [] := by
+  cases eq : t.destination with
+  | nil => rfl
+  | cons c cs => exact False.elim (other (h.destinationPresent.mp (by simp [eq])))
+
+private theorem pageAgrees (e : Codec) (t : R) :
+    materialize e (pageWrites t) = pageImage e t := by
+  by_cases size : 0 < t.size <;> by_cases cursor : t.cursor = [] <;>
+    cases n : e.num t.size <;> cases c : e.str t.cursor <;>
+    simp [pageWrites, pageImage, size, cursor, materialize, parts,
+      concatParts, n, c, List.append_assoc] <;> rfl
+
+private theorem listingAgrees (e : Codec) (op : ReadOp) (t : R) (key : String)
+    (opening : Bytes) (page : Option Bytes)
+    (listed : listing op = true) (kind : scopeKey t.kind = some key)
+    (layout : literal "{" ++ literal "\"scope\":{" ++ literal "\"" ++ literal key ++
+      literal "\":" = opening)
+    (pageBytes : materialize e (pageWrites t) = page) :
+    materialize e (program op t) = listImage e t opening page := by
+  subst opening
+  cases id : e.str t.id <;> cases page <;>
+    simp [program, listed, kind, materializeAppend, materialize, parts, concatParts, id,
+      pageBytes, listImage, List.append_assoc] <;> rfl
+
+private theorem getAgrees (e : Codec) (op : ReadOp) (t : R)
+    (listed : listing op = false) (destination : t.destination = []) :
+    materialize e (program op t) = getImage e t := by
+  cases id : e.str t.id <;>
+    simp [program, listed, destination, materialize, parts,
+      concatParts, id, getImage, List.append_assoc] <;> rfl
+
+private theorem downloadAgrees (e : Codec) (t : R) (destination : t.destination ≠ []) :
+    materialize e (program .attachmentsDownload t) = downloadImage e t := by
+  cases id : e.str t.id <;> cases d : e.str t.destination <;>
+    simp [program, listing, destination, materialize, parts,
+      concatParts, id, d, downloadImage, List.append_assoc] <;> rfl
+
+private theorem programAgrees (e : Codec) (r : Request R) (op : ReadOp)
+    (operation : r.readerOp = some op) (facts : Facts op r.tail) :
+    materialize e (program op r.tail) = varImage e r := by
+  have target := facts.target
+  cases op
+  case tasksGet =>
+    simpa [varImage, operation] using getAgrees e .tasksGet r.tail rfl (noDestination facts (by decide))
+  case foldersGet =>
+    simpa [varImage, operation] using getAgrees e .foldersGet r.tail rfl (noDestination facts (by decide))
+  case attachmentsGet =>
+    simpa [varImage, operation] using getAgrees e .attachmentsGet r.tail rfl (noDestination facts (by decide))
+  case attachmentsDownload =>
+    simpa [varImage, operation] using downloadAgrees e r.tail (facts.destinationPresent.mpr rfl)
+  case tasksList =>
+    cases hk : r.tail.kind <;> simp [validTarget, hk] at target
+    all_goals
+      simp only [varImage, operation, hk]
+      apply listingAgrees
+      · rfl
+      · rw [hk] <;> rfl
+      · rfl
+      · exact pageAgrees e r.tail
+  case foldersList =>
+    obtain ⟨size, cursor⟩ := noPage facts (by decide)
+    cases hk : r.tail.kind <;> simp [validTarget, hk] at target
+    all_goals
+      simp only [varImage, operation, hk]
+      apply listingAgrees
+      · rfl
+      · rw [hk] <;> rfl
+      · rfl
+      · simp [pageWrites, size, cursor, materialize]
+  case attachmentsList =>
+    obtain ⟨size, cursor⟩ := noPage facts (by decide)
+    cases hk : r.tail.kind <;> simp [validTarget, hk] at target
+    all_goals
+      simp only [varImage, operation, hk]
+      apply listingAgrees
+      · rfl
+      · rw [hk] <;> rfl
+      · rfl
+      · simp [pageWrites, size, cursor, materialize]
+
+private def outputBound : Nat := 128 + 4 + 6 + 6 * (512 + 4096 + 1000)
+
+private def BoundedImage (image : Option Bytes) : Prop :=
+  ∃ b, image = some b ∧ 0 < b.length ∧ b.length ≤ outputBound
+
+private theorem boundedPage (e : Codec) (t : R)
+    (number : 0 < t.size → NumberOK e t.size)
+    (cursor : t.cursor ≠ [] → StringOK e t.cursor) :
+    ∃ p, pageImage e t = some p ∧ p.length ≤ 64 + 4 + (2 + 6 * t.cursor.length) := by
+  by_cases size : 0 < t.size
+  · obtain ⟨n, hn, _, nb⟩ := number size
+    by_cases empty : t.cursor = []
+    · have frame : (literal ",\"page\":{\"pageSize\":").length + (literal "}").length ≤ 64 :=
+        by decide
+      refine ⟨literal ",\"page\":{\"pageSize\":" ++ n ++ literal "}",
+        by simp [pageImage, size, empty, hn], ?_⟩
+      simp only [List.length_append]
+      omega
+    · obtain ⟨c, hc, cb⟩ := cursor empty
+      have frame : (literal ",\"page\":{\"pageSize\":").length +
+          (literal ",\"nextPageToken\":").length + (literal "}").length ≤ 64 := by decide
+      refine ⟨literal ",\"page\":{\"pageSize\":" ++ n ++ literal ",\"nextPageToken\":" ++ c ++ literal "}",
+        by simp [pageImage, size, empty, hn, hc], ?_⟩
+      simp only [List.length_append]
+      omega
+  · by_cases empty : t.cursor = []
+    · exact ⟨[], by simp [pageImage, size, empty], by simp⟩
+    · obtain ⟨c, hc, cb⟩ := cursor empty
+      have frame : (literal ",\"page\":{\"nextPageToken\":").length + (literal "}").length ≤ 64 :=
+        by decide
+      refine ⟨literal ",\"page\":{\"nextPageToken\":" ++ c ++ literal "}",
+        by simp [pageImage, size, empty, hc], ?_⟩
+      simp only [List.length_append]
+      omega
+
+private theorem boundedList (e : Codec) (t : R) (opening : Bytes) (page : Option Bytes)
+    (positive : 0 < opening.length) (frame : opening.length + 2 ≤ 64)
+    (id : StringOK e t.id) (idBound : t.id.length ≤ 512) (cursorBound : t.cursor.length ≤ 4096)
+    (pageBound : ∃ p, page = some p ∧ p.length ≤ 64 + 4 + (2 + 6 * t.cursor.length)) :
+    BoundedImage (listImage e t opening page) := by
+  obtain ⟨i, hi, ib⟩ := id
+  obtain ⟨p, hp, pb⟩ := pageBound
+  have close : (literal "}").length = 1 := rfl
+  refine ⟨opening ++ i ++ literal "}" ++ p ++ literal "}", by simp [listImage, hi, hp], ?_, ?_⟩
+  · simp only [List.length_append, close]
+    omega
+  · simp only [List.length_append, close, outputBound]
+    omega
+
+private theorem boundedGet (e : Codec) (t : R) (id : StringOK e t.id)
+    (idBound : t.id.length ≤ 512) : BoundedImage (getImage e t) := by
+  obtain ⟨i, hi, ib⟩ := id
+  have positive : 0 < (literal "{\"id\":").length := by decide
+  have frame : (literal "{\"id\":").length + (literal "}").length ≤ 128 := by decide
+  refine ⟨literal "{\"id\":" ++ i ++ literal "}", by simp [getImage, hi], ?_, ?_⟩
+  · simp only [List.length_append]
+    omega
+  · simp only [List.length_append, outputBound]
+    omega
+
+private theorem boundedDownload (e : Codec) (t : R) (id : StringOK e t.id)
+    (idBound : t.id.length ≤ 512) (destination : StringOK e t.destination)
+    (destinationBound : t.destination.length ≤ 1000) : BoundedImage (downloadImage e t) := by
+  obtain ⟨i, hi, ib⟩ := id
+  obtain ⟨d, hd, db⟩ := destination
+  have positive : 0 < (literal "{\"id\":").length := by decide
+  have frame : (literal "{\"id\":").length + (literal ",\"destination\":").length +
+      (literal "}").length ≤ 128 := by decide
+  refine ⟨literal "{\"id\":" ++ i ++ literal ",\"destination\":" ++ d ++ literal "}",
+    by simp [downloadImage, hi, hd], ?_, ?_⟩
+  · simp only [List.length_append]
+    omega
+  · simp only [List.length_append, outputBound]
+    omega
+
+private theorem boundedImage (e : Codec) (r : Request R) (op : ReadOp)
+    (operation : r.readerOp = some op) (facts : Facts op r.tail) (atoms : AtomsOK e r) :
+    BoundedImage (varImage e r) := by
+  obtain ⟨id, size, cursor, destination⟩ := atoms
+  have target := facts.target
+  have idBound := facts.idBound
+  have cursorBound := facts.cursorBound
+  have paged := boundedPage e r.tail size cursor
+  have unpaged : ∃ p : Bytes, some [] = some p ∧ p.length ≤
+      64 + 4 + (2 + 6 * r.tail.cursor.length) := ⟨[], rfl, by simp⟩
+  cases op
+  case tasksGet =>
+    simpa [varImage, operation] using boundedGet e r.tail id idBound
+  case foldersGet =>
+    simpa [varImage, operation] using boundedGet e r.tail id idBound
+  case attachmentsGet =>
+    simpa [varImage, operation] using boundedGet e r.tail id idBound
+  case attachmentsDownload =>
+    have present := facts.destinationPresent.mpr rfl
+    simpa [varImage, operation] using
+      boundedDownload e r.tail id idBound (destination present) facts.destinationBound
+  case tasksList =>
+    cases hk : r.tail.kind <;> simp [validTarget, hk] at target
+    all_goals
+      simp only [varImage, operation, hk]
+      exact boundedList e r.tail _ _ (by decide) (by decide) id idBound cursorBound paged
+  case foldersList =>
+    cases hk : r.tail.kind <;> simp [validTarget, hk] at target
+    all_goals
+      simp only [varImage, operation, hk]
+      exact boundedList e r.tail _ _ (by decide) (by decide) id idBound cursorBound unpaged
+  case attachmentsList =>
+    cases hk : r.tail.kind <;> simp [validTarget, hk] at target
+    all_goals
+      simp only [varImage, operation, hk]
+      exact boundedList e r.tail _ _ (by decide) (by decide) id idBound cursorBound unpaged
+
+private theorem failedPage (e : Codec) (t : R)
+    (fail : (0 < t.size ∧ e.num t.size = none) ∨
+      (t.cursor ≠ [] ∧ e.str t.cursor = none)) :
+    pageImage e t = none := by
+  rcases fail with ⟨size, hn⟩ | ⟨cursor, hc⟩
+  · by_cases empty : t.cursor = [] <;> simp [pageImage, size, empty, hn]
+  · by_cases size : 0 < t.size <;> cases n : e.num t.size <;>
+      simp [pageImage, size, cursor, hc, n]
+
+private theorem failedImage (e : Codec) (r : Request R) (op : ReadOp)
+    (operation : r.readerOp = some op) (facts : Facts op r.tail) (fail : CallsFail e r) :
+    varImage e r = none := by
+  have pageFailure :
+      ((0 < r.tail.size ∧ e.num r.tail.size = none) ∨
+        (r.tail.cursor ≠ [] ∧ e.str r.tail.cursor = none)) → varImage e r = none := by
+    intro failure
+    by_cases tasks : op = .tasksList
+    · subst op
+      have missing := failedPage e r.tail failure
+      cases hk : r.tail.kind <;> cases id : e.str r.tail.id <;>
+        simp [varImage, operation, hk, listImage, id, missing]
+    · obtain ⟨zero, empty⟩ := noPage facts tasks
+      rcases failure with ⟨positive, _⟩ | ⟨present, _⟩
+      · omega
+      · exact False.elim (present empty)
+  rcases fail with hi | hn | hc | ⟨present, hd⟩
+  · cases op <;> cases hk : r.tail.kind <;>
+      simp [varImage, operation, hk, listImage, getImage, downloadImage, hi]
+  · exact pageFailure (Or.inl hn)
+  · exact pageFailure (Or.inr hc)
+  · have download := facts.destinationPresent.mp present
+    subst op
+    cases id : e.str r.tail.id <;> simp [varImage, operation, downloadImage, id, hd]
+
+private theorem buildContinuation (u : Inputs V) (e : Codec) (r : Request R) (op : ReadOp)
+    (guard : validRead (upstream u) r = some op) :
+    buildVars u e r = bufferResult (run e storageOK ⟨[], false⟩ (program op r.tail)) := by
+  cases result : run e storageOK ⟨[], false⟩ (program op r.tail) <;>
+    simp [buildVars, directRun, guard, result]
+
+theorem invalidDirectGuard (u : Inputs V) (e : Codec) (r : Request R)
+    (guard : validRead (upstream u) r = none) : buildVars u e r = none := by
+  simp [buildVars, directRun, guard, bufferResult]
+
+theorem rejectedDocument (u : Inputs V) (e : Codec) (appendOK : Append) (r : Request R) :
+    directRun u e appendOK r none = none := by
+  cases guard : validRead (upstream u) r <;> simp [directRun, guard]
+
+-- In the actual call the document is the allocation returned by concatenate.
+-- Its bytes do not affect the successful-storage variables projection.
+theorem documentIndependent (u : Inputs V) (e : Codec) (r : Request R) (doc : Bytes) :
+    bufferResult ((directRun u e storageOK r (some doc)).map Prod.snd) = buildVars u e r := by
+  cases guard : validRead (upstream u) r with
+  | none => simp [buildVars, directRun, guard]
+  | some op =>
+    cases result : run e storageOK ⟨[], false⟩ (program op r.tail) <;>
+      simp [buildVars, directRun, guard, result]
+
+theorem generatedVariableImage {u : Inputs V} {v : View V} {s : Selection Options}
+    {r : Request R} {e : Codec} (saved : D (upstream u) v s r) (atoms : AtomsOK e r) :
+    ∃ b, buildVars u e r = some b ∧ varImage e r = some b ∧
+      0 < b.length ∧ b.length ≤ 65536 := by
+  obtain ⟨op, guard, operation, valid, sink⟩ := savedGuard saved
+  have facts := savedFacts operation valid sink
+  obtain ⟨b, image, positive, bounded⟩ := boundedImage e r op operation facts atoms
+  have encoded : materialize e (program op r.tail) = some b :=
+    (programAgrees e r op operation facts).trans image
+  have executeBound : outputBound ≤ 65536 := by decide
+  have storageBound : 65536 ≤ cap := by decide
+  have fits : ([] : Bytes).length + b.length ≤ cap := by
+    simpa using Nat.le_trans bounded (Nat.le_trans executeBound storageBound)
+  refine ⟨b, ?_, image, positive, Nat.le_trans bounded executeBound⟩
+  rw [buildContinuation u e r op guard, cleanRun e _ [] b encoded fits] <;> simp [bufferResult]
+
+theorem generatedVariableFailure {u : Inputs V} {v : View V} {s : Selection Options}
+    {r : Request R} {e : Codec} (saved : D (upstream u) v s r) (fail : CallsFail e r) :
+    buildVars u e r = none ∧ varImage e r = none := by
+  obtain ⟨op, guard, operation, valid, sink⟩ := savedGuard saved
+  have facts := savedFacts operation valid sink
+  have image := failedImage e r op operation facts fail
+  have missing : materialize e (program op r.tail) = none :=
+    (programAgrees e r op operation facts).trans image
+  exact ⟨(buildContinuation u e r op guard).trans
+    (missingRun e storageOK _ ⟨[], false⟩ missing), image⟩
+
+theorem generatedDocumentAndVariables {u : Inputs V} {v : View V} {s : Selection Options}
+    {r : Request R} {e : Codec} (saved : D (upstream u) v s r) (atoms : AtomsOK e r) :
+    ∃ op i b, r.readerOp = some op ∧ ByteWitness (upstream u) r s.fields op i ∧
+      buildVars u e r = some b ∧ varImage e r = some b ∧
+      0 < b.length ∧ b.length ≤ 65536 := by
+  obtain ⟨op, i, operation, doc⟩ := generatedDocumentImage saved
+  obtain ⟨b, built, image, positive, bounded⟩ := generatedVariableImage saved atoms
+  exact ⟨op, i, b, operation, doc, built, image, positive, bounded⟩
+
+-- These branch assertions use the reference continuation directly so a
+-- faulty success projection cannot mask a change in the retained buffer.
+
+theorem unknownScopeReturnsEarly (e : Codec) (appendOK : Append) (op : ReadOp) (t : R)
+    (listed : listing op = true) (unknown : scopeKey t.kind = none) :
+    run e appendOK ⟨[], false⟩ (program op t) = none := by
+  simp [program, listed, unknown, run, parts]
+
+theorem numberFailureReturnsEarly (e : Codec) (appendOK : Append) (b : Buffer)
+    (n : Int) (rest : List Write) (missing : e.num n = none) :
+    run e appendOK b (.size n :: rest) = none := by
+  simp [run, parts, missing]
+
+theorem stringFailurePreservesPrefix (e : Codec) (appendOK : Append) (before x after : Bytes)
+    (missing : e.str x = none) :
+    run e appendOK ⟨before, false⟩ [.str "id" x false, .raw after] = some ⟨before, true⟩ := by
+  simp [run, parts, missing, putParts, putPart]
+
+theorem numberFailureAfterStringFailure (e : Codec) (appendOK : Append) (b : Buffer)
+    (x : Bytes) (n : Int) (missingString : e.str x = none) (missingNumber : e.num n = none) :
+    run e appendOK b [.str "id" x false, .size n] = none := by
+  simp [run, parts, missingString, missingNumber]
+
+theorem appendFailureSticks (e : Codec) (appendOK : Append) (before p after : Bytes)
+    (fits : p.length ≤ 16777216 - before.length) (failure : appendOK before p = false) :
+    run e appendOK ⟨before, false⟩ [.raw p, .raw after] = some ⟨before, true⟩ := by
+  have allowed : ¬ cap - before.length < p.length := Nat.not_lt.mpr fits
+  simp [run, parts, putParts, putPart, allowed, failure]
+
+theorem capFailureSticks (e : Codec) (before p after : Bytes)
+    (over : 16777216 - before.length < p.length) :
+    run e storageOK ⟨before, false⟩ [.raw p, .raw after] = some ⟨before, true⟩ := by
+  have denied : cap - before.length < p.length := over
+  simp [run, parts, putParts, putPart, denied]
+
+theorem exactCapAllowed (e : Codec) (before p : Bytes)
+    (start : before.length ≤ 16777216) (atCap : before.length + p.length = 16777216) :
+    run e storageOK ⟨before, false⟩ [.raw p] = some ⟨before ++ p, false⟩ := by
+  have allowed : ¬ cap - before.length < p.length := by
+    unfold cap
+    omega
+  simp [run, parts, putParts, putPart, allowed, storageOK]
+
+inductive Fixture where
+  | tasksAccount | tasksSize | tasksCursor | tasksBoth | tasksGet
+  | foldersSpace | foldersGet | attachmentsTask | attachmentsGet | download
+
+private def fixtureOp : Fixture → ReadOp
+  | .tasksAccount | .tasksSize | .tasksCursor | .tasksBoth => .tasksList
+  | .tasksGet => .tasksGet
+  | .foldersSpace => .foldersList
+  | .foldersGet => .foldersGet
+  | .attachmentsTask => .attachmentsList
+  | .attachmentsGet => .attachmentsGet
+  | .download => .attachmentsDownload
+
+private def fixtureOperands : Fixture → List (Operand × Bytes)
+  | .tasksAccount => [(.tenant, literal "X")]
+  | .tasksSize => [(.folder, literal "F"), (.pageSize, literal "1")]
+  | .tasksCursor => [(.space, literal "S"), (.cursor, literal "a\"b\\c")]
+  | .tasksBoth => [(.project, literal "P"), (.pageSize, literal "1000"), (.cursor, literal "next+? x")]
+  | .tasksGet => [(.id, literal "T")]
+  | .foldersSpace => [(.space, literal "S")]
+  | .foldersGet => [(.id, literal "F")]
+  | .attachmentsTask => [(.task, literal "T")]
+  | .attachmentsGet => [(.id, literal "A")]
+  | .download => [(.id, literal "A"), (.destination, literal "/tmp/a\"b\\c"),
+      (.sinkGrant, literal "/tmp/a\"b\\c")]
+
+private def fixtureOptions (f : Fixture) : Options :=
+  let lookup := fun k => (fixtureOperands f).find? (fun p => decide (p.1 = k))
+  ⟨fun k => (lookup k).isSome, fun k => ((lookup k).map Prod.snd).getD []⟩
+
+private def fixtureParsed (f : Fixture) : Parsed Options :=
+  ⟨true, some (fixtureOp f), fixtureOptions f⟩
+
+private def fixtureInputs : Inputs Fixture where
+  selectRest := fun v => some (fixtureParsed v.tail)
+  parseUInt10 := fun b =>
+    if b = literal "1" then some 1 else if b = literal "1000" then some 1000 else none
+  utf8Valid := fun b => b.all (fun c => decide (c.toNat < 128))
+
+-- Fixed residual Select bytes admitted as an unclosed field argument by the
+-- containment scan. They do not appear in a variables instruction.
+private def fixtureView (f : Fixture) : View Fixture := ⟨true, literal "id(arg:", f⟩
+
+private def fixtureSelection (f : Fixture) : Selection Options :=
+  ⟨fixtureParsed f, literal "id(arg:"⟩
+
+-- Written independently of requestRest and selection.
+private def fixtureTail : Fixture → R
+  | .tasksAccount => ⟨.account, literal "X", 0, [], []⟩
+  | .tasksSize => ⟨.folder, literal "F", 1, [], []⟩
+  | .tasksCursor => ⟨.space, literal "S", 0, literal "a\"b\\c", []⟩
+  | .tasksBoth => ⟨.project, literal "P", 1000, literal "next+? x", []⟩
+  | .tasksGet => ⟨.task, literal "T", 0, [], []⟩
+  | .foldersSpace => ⟨.space, literal "S", 0, [], []⟩
+  | .foldersGet => ⟨.folder, literal "F", 0, [], []⟩
+  | .attachmentsTask => ⟨.task, literal "T", 0, [], []⟩
+  | .attachmentsGet => ⟨.attachment, literal "A", 0, [], []⟩
+  | .download => ⟨.attachment, literal "A", 0, [], literal "/tmp/a\"b\\c"⟩
+
+private def fixtureRequest (f : Fixture) : Request R := ⟨some (fixtureOp f), fixtureTail f⟩
+
+theorem concreteSaved (f : Fixture) :
+    D (upstream fixtureInputs) (fixtureView f) (fixtureSelection f) (fixtureRequest f) := by
+  cases f <;> exact ⟨rfl, rfl, rfl⟩
+
+-- These are fixture observations only, with no claim about a core encoder.
+private def fixtureQuote (x : Bytes) : Bytes :=
+  if x = literal "a\"b\\c" then literal "\"a\\\"b\\\\c\""
+  else if x = literal "/tmp/a\"b\\c" then literal "\"/tmp/a\\\"b\\\\c\""
+  else literal "\"" ++ x ++ literal "\""
+
+private def fixtureNumber (n : Int) : Bytes :=
+  if n = 1000 then literal "1000" else literal "1"
+
+private def fixtureCodec : Codec :=
+  ⟨fun x => some (fixtureQuote x), fun n => some (fixtureNumber n)⟩
+
+theorem concreteAtoms (f : Fixture) : AtomsOK fixtureCodec (fixtureRequest f) := by
+  let t := (fixtureRequest f).tail
+  refine ⟨⟨fixtureQuote t.id, rfl, ?_⟩, ?_, ?_, ?_⟩
+  · cases f <;> decide
+  · intro _
+    refine ⟨fixtureNumber t.size, rfl, ?_, ?_⟩ <;> cases f <;> decide
+  · intro _
+    exact ⟨fixtureQuote t.cursor, rfl, by cases f <;> decide⟩
+  · intro _
+    exact ⟨fixtureQuote t.destination, rfl, by cases f <;> decide⟩
+
+private def fixtureBytes : Fixture → Bytes
+  | .tasksAccount => literal "{\"scope\":{\"accountId\":\"X\"}}"
+  | .tasksSize => literal "{\"scope\":{\"folderId\":\"F\"},\"page\":{\"pageSize\":1}}"
+  | .tasksCursor => literal "{\"scope\":{\"spaceId\":\"S\"},\"page\":{\"nextPageToken\":\"a\\\"b\\\\c\"}}"
+  | .tasksBoth => literal "{\"scope\":{\"projectId\":\"P\"},\"page\":{\"pageSize\":1000,\"nextPageToken\":\"next+? x\"}}"
+  | .tasksGet => literal "{\"id\":\"T\"}"
+  | .foldersSpace => literal "{\"scope\":{\"spaceId\":\"S\"}}"
+  | .foldersGet => literal "{\"id\":\"F\"}"
+  | .attachmentsTask => literal "{\"scope\":{\"taskId\":\"T\"}}"
+  | .attachmentsGet => literal "{\"id\":\"A\"}"
+  | .download => literal "{\"id\":\"A\",\"destination\":\"/tmp/a\\\"b\\\\c\"}"
+
+theorem builderLiteralFixtures (f : Fixture) :
+    buildVars fixtureInputs fixtureCodec (fixtureRequest f) = some (fixtureBytes f) := by
+  cases f <;> rfl
+
+theorem imageLiteralFixtures (f : Fixture) :
+    varImage fixtureCodec (fixtureRequest f) = some (fixtureBytes f) := by
+  cases f <;> rfl
+
+/-!
+Successful scalar writes from the reviewed dev-2026-12-nightly:709b1cf
+core sources in docs/migration/wrike-scalar-correspondence.md.
+
+The source interpretation requires the recorded source hashes, the actual
+upstream checks, correctly reflected boxed string and signed int, zero JSON
+options, no custom marshaler, and the recorded Darwin arm64/amd64 widths.
+For successful storage it requires a usable empty builder with the intended
+allocator, full successful writes that append exactly their payloads, an
+exact copy into the integer buffer, and a view of the resulting bytes.
+The model stops at the return from direct. It makes no claim about allocation
+failures, partial publication, or subsequent reader validation.
+
+For scalars above FF, the supplied intervals must agree pointwise with the
+pinned core print predicate (including Other_Lowercase and Other_Uppercase).
+The fixed decoder-error write also requires the audited printable FFFD entry.
+Neither assumption follows from an arbitrary model table or from D.
+-/
+
+private abbrev Ranges := List (Nat × Nat)
+
+private def printable (t : Ranges) (c : Nat) : Bool :=
+  if c ≤ 255 then
+    decide ((32 ≤ c ∧ c ≤ 126) ∨ (161 ≤ c ∧ c ≤ 172) ∨ (174 ≤ c ∧ c ≤ 255))
+  else t.any (fun p => decide (p.1 ≤ c ∧ c ≤ p.2))
+
+private def continuation (b : Nat) : Prop := 128 ≤ b ∧ b < 192
+private instance (b : Nat) : Decidable (continuation b) := by
+  unfold continuation
+  infer_instance
+
+-- Low-bit masks are residues modulo the indicated power of two. The fields
+-- in the decoder are disjoint, so the shifted ORs are the sums below.
+private def decodeTwo (a b : Nat) : Option Nat :=
+  if 194 ≤ a ∧ a < 224 ∧ continuation b then
+    some (a % 32 * 64 + b % 64)
+  else none
+
+private def decodeThree (a b c : Nat) : Option Nat :=
+  if 224 ≤ a ∧ a < 240 ∧ continuation b ∧ continuation c ∧
+      (a = 224 → 160 ≤ b) ∧ (a = 237 → b < 160) then
+    some ((a % 16 * 64 + b % 64) * 64 + c % 64)
+  else none
+
+private def decodeFour (a b c d : Nat) : Option Nat :=
+  if 240 ≤ a ∧ a < 245 ∧ continuation b ∧ continuation c ∧ continuation d ∧
+      (a = 240 → 144 ≤ b) ∧ (a = 244 → b < 144) then
+    some (((a % 8 * 64 + b % 64) * 64 + c % 64) * 64 + d % 64)
+  else none
+
+-- The reference checks scalar ranges after base-64 reconstruction. In each
+-- candidate, the leading tag is subtracted before reading the payload.
+private def valueTwo (a b : Nat) : Nat :=
+  (a - 192) * 64 + (b - 128)
+
+private def valueThree (a b c : Nat) : Nat :=
+  (a - 224) * 4096 + (b - 128) * 64 + (c - 128)
+
+private def valueFour (a b c d : Nat) : Nat :=
+  (a - 240) * 262144 + (b - 128) * 4096 + (c - 128) * 64 + (d - 128)
+
+private def canonicalTwo (a b : Nat) : Option Nat :=
+  let v := valueTwo a b
+  if 192 ≤ a ∧ a < 224 ∧ continuation b ∧ 128 ≤ v then some v else none
+
+private def canonicalThree (a b c : Nat) : Option Nat :=
+  let v := valueThree a b c
+  if 224 ≤ a ∧ a < 240 ∧ continuation b ∧ continuation c ∧
+      2048 ≤ v ∧ (v < 55296 ∨ 57344 ≤ v) then some v else none
+
+private def canonicalFour (a b c d : Nat) : Option Nat :=
+  let v := valueFour a b c d
+  if 240 ≤ a ∧ a < 248 ∧ continuation b ∧ continuation c ∧ continuation d ∧
+      65536 ≤ v ∧ v < 1114112 then some v else none
+
+-- A continuation contributes less than one radix unit. Peel those units
+-- before reasoning about the restricted lead and second-byte ranges.
+private theorem radixAtLeast (x y n : Nat) (tail : y < 64) :
+    n * 64 ≤ x * 64 + y ↔ n ≤ x := by omega
+
+private theorem radixBelow (x y n : Nat) (tail : y < 64) :
+    x * 64 + y < n * 64 ↔ x < n := by omega
+
+private theorem twoMinimum (a b : Nat) (lead : 192 ≤ a) (cb : continuation b) :
+    128 ≤ valueTwo a b ↔ 194 ≤ a := by
+  have digit : b - 128 < 64 := by
+    unfold continuation at cb
+    omega
+  change (2 * 64 ≤ (a - 192) * 64 + (b - 128)) ↔ 194 ≤ a
+  rw [radixAtLeast (a - 192) (b - 128) 2 digit]
+  omega
+
+private theorem twoGuard (a b : Nat) :
+    (194 ≤ a ∧ a < 224 ∧ continuation b) ↔
+      (192 ≤ a ∧ a < 224 ∧ continuation b ∧ 128 ≤ valueTwo a b) := by
+  constructor
+  · rintro ⟨lo, hi, cb⟩
+    have lead : 192 ≤ a := by omega
+    exact ⟨lead, hi, cb, (twoMinimum a b lead cb).mpr lo⟩
+  · rintro ⟨lo, hi, cb, min⟩
+    exact ⟨(twoMinimum a b lo cb).mp min, hi, cb⟩
+
+private theorem threeLead (a b : Nat) (lo : 224 ≤ a) (cb : continuation b) :
+    (32 ≤ (a - 224) * 64 + (b - 128)) ↔ (a = 224 → 160 ≤ b) := by
+  unfold continuation at cb
+  by_cases first : a = 224
+  · subst a
+    simp <;> omega
+  · constructor
+    · intro _ eq
+      exact (first eq).elim
+    · intro _
+      omega
+
+private theorem threeSurrogate (a b : Nat) (lo : 224 ≤ a) (cb : continuation b) :
+    ((a - 224) * 64 + (b - 128) < 864 ∨ 896 ≤ (a - 224) * 64 + (b - 128)) ↔
+      (a = 237 → b < 160) := by
+  unfold continuation at cb
+  by_cases before : a < 237
+  · have below : (a - 224) * 64 + (b - 128) < 864 := by omega
+    exact ⟨fun _ eq => by omega, fun _ => Or.inl below⟩
+  by_cases boundary : a = 237
+  · subst a
+    constructor
+    · intro outside _
+      rcases outside with below | above <;> omega
+    · intro narrow
+      have below := narrow rfl
+      exact Or.inl (by omega)
+  · have above : 896 ≤ (a - 224) * 64 + (b - 128) := by omega
+    exact ⟨fun _ eq => (boundary eq).elim, fun _ => Or.inr above⟩
+
+private theorem threeGuard (a b c : Nat) :
+    (224 ≤ a ∧ a < 240 ∧ continuation b ∧ continuation c ∧
+      (a = 224 → 160 ≤ b) ∧ (a = 237 → b < 160)) ↔
+    (224 ≤ a ∧ a < 240 ∧ continuation b ∧ continuation c ∧
+      2048 ≤ valueThree a b c ∧
+      (valueThree a b c < 55296 ∨ 57344 ≤ valueThree a b c)) := by
+  let high := (a - 224) * 64 + (b - 128)
+  have shape : valueThree a b c = high * 64 + (c - 128) := by
+    change (a - 224) * 4096 + (b - 128) * 64 + (c - 128) =
+      ((a - 224) * 64 + (b - 128)) * 64 + (c - 128)
+    simp only [Nat.add_mul, Nat.mul_assoc] <;> rfl
+  have ranges (cc : continuation c) :
+      (2048 ≤ valueThree a b c ∧ (valueThree a b c < 55296 ∨ 57344 ≤ valueThree a b c)) ↔
+        (32 ≤ high ∧ (high < 864 ∨ 896 ≤ high)) := by
+    unfold continuation at cc
+    have digit : c - 128 < 64 := by omega
+    rw [shape]
+    change (32 * 64 ≤ high * 64 + (c - 128) ∧
+      (high * 64 + (c - 128) < 864 * 64 ∨ 896 * 64 ≤ high * 64 + (c - 128))) ↔ _
+    rw [radixAtLeast high _ 32 digit, radixBelow high _ 864 digit,
+      radixAtLeast high _ 896 digit]
+  constructor
+  · rintro ⟨lo, hi, cb, cc, first, surrogate⟩
+    exact ⟨lo, hi, cb, cc, (ranges cc).mpr
+      ⟨(threeLead a b lo cb).mpr first, (threeSurrogate a b lo cb).mpr surrogate⟩⟩
+  · rintro ⟨lo, hi, cb, cc, min, outside⟩
+    obtain ⟨first, surrogate⟩ := (ranges cc).mp ⟨min, outside⟩
+    exact ⟨lo, hi, cb, cc, (threeLead a b lo cb).mp first, (threeSurrogate a b lo cb).mp surrogate⟩
+
+private theorem fourLead (a b : Nat) (lo : 240 ≤ a) (cb : continuation b) :
+    (16 ≤ (a - 240) * 64 + (b - 128)) ↔ (a = 240 → 144 ≤ b) := by
+  unfold continuation at cb
+  by_cases first : a = 240
+  · subst a
+    simp <;> omega
+  · constructor
+    · intro _ eq
+      exact (first eq).elim
+    · intro _
+      omega
+
+private theorem fourMaximum (a b : Nat) (lo : 240 ≤ a) (cb : continuation b) :
+    ((a - 240) * 64 + (b - 128) < 272) ↔ (a < 245 ∧ (a = 244 → b < 144)) := by
+  unfold continuation at cb
+  by_cases before : a < 244
+  · have below : (a - 240) * 64 + (b - 128) < 272 := by omega
+    exact ⟨fun _ => ⟨by omega, fun eq => by omega⟩, fun _ => below⟩
+  by_cases boundary : a = 244
+  · subst a
+    exact ⟨fun below => ⟨by decide, fun _ => by omega⟩, fun h => by
+      have narrow := h.2 rfl
+      omega⟩
+  · constructor
+    · intro below
+      omega
+    · rintro ⟨hi, _⟩
+      omega
+
+private theorem fourGuard (a b c d : Nat) :
+    (240 ≤ a ∧ a < 245 ∧ continuation b ∧ continuation c ∧ continuation d ∧
+      (a = 240 → 144 ≤ b) ∧ (a = 244 → b < 144)) ↔
+    (240 ≤ a ∧ a < 248 ∧ continuation b ∧ continuation c ∧ continuation d ∧
+      65536 ≤ valueFour a b c d ∧ valueFour a b c d < 1114112) := by
+  let high := (a - 240) * 64 + (b - 128)
+  let middle := high * 64 + (c - 128)
+  have shape : valueFour a b c d = middle * 64 + (d - 128) := by
+    change (a - 240) * 262144 + (b - 128) * 4096 + (c - 128) * 64 + (d - 128) =
+      (((a - 240) * 64 + (b - 128)) * 64 + (c - 128)) * 64 + (d - 128)
+    simp only [Nat.add_mul, Nat.mul_assoc] <;> rfl
+  have ranges (cc : continuation c) (cd : continuation d) :
+      (65536 ≤ valueFour a b c d ∧ valueFour a b c d < 1114112) ↔
+        (16 ≤ high ∧ high < 272) := by
+    unfold continuation at cc cd
+    have third : c - 128 < 64 := by omega
+    have fourth : d - 128 < 64 := by omega
+    rw [shape]
+    change (1024 * 64 ≤ middle * 64 + (d - 128) ∧ middle * 64 + (d - 128) < 17408 * 64) ↔ _
+    rw [radixAtLeast middle _ 1024 fourth, radixBelow middle _ 17408 fourth]
+    change (16 * 64 ≤ high * 64 + (c - 128) ∧ high * 64 + (c - 128) < 272 * 64) ↔ _
+    rw [radixAtLeast high _ 16 third, radixBelow high _ 272 third]
+  constructor
+  · rintro ⟨lo, hi, cb, cc, cd, first, last⟩
+    exact ⟨lo, by omega, cb, cc, cd, (ranges cc cd).mpr
+      ⟨(fourLead a b lo cb).mpr first, (fourMaximum a b lo cb).mpr ⟨hi, last⟩⟩⟩
+  · rintro ⟨lo, _, cb, cc, cd, min, max⟩
+    obtain ⟨first, last⟩ := (ranges cc cd).mp ⟨min, max⟩
+    obtain ⟨hi, narrow⟩ := (fourMaximum a b lo cb).mp last
+    exact ⟨lo, hi, cb, cc, cd, (fourLead a b lo cb).mp first, narrow⟩
+
+private theorem decodeTwoExact (a b : Nat) : decodeTwo a b = canonicalTwo a b := by
+  simp only [decodeTwo, canonicalTwo, ← twoGuard]
+  split
+  · rename_i h
+    rcases h with ⟨lo, hi, cont⟩
+    unfold continuation at cont
+    have payload : a % 32 * 64 + b % 64 = valueTwo a b := by
+      unfold valueTwo
+      omega
+    rw [payload]
+  · rfl
+
+private theorem decodeThreeExact (a b c : Nat) : decodeThree a b c = canonicalThree a b c := by
+  simp only [decodeThree, canonicalThree, ← threeGuard]
+  split
+  · rename_i h
+    rcases h with ⟨lo, hi, cb, cc, _⟩
+    unfold continuation at cb cc
+    have payload : (a % 16 * 64 + b % 64) * 64 + c % 64 = valueThree a b c := by
+      unfold valueThree
+      omega
+    rw [payload]
+  · rfl
+
+private theorem decodeFourExact (a b c d : Nat) :
+    decodeFour a b c d = canonicalFour a b c d := by
+  simp only [decodeFour, canonicalFour, ← fourGuard]
+  split
+  · rename_i h
+    rcases h with ⟨lo, hi, cb, cc, cd, _⟩
+    unfold continuation at cb cc cd
+    have payload :
+        ((a % 8 * 64 + b % 64) * 64 + c % 64) * 64 + d % 64 = valueFour a b c d := by
+      unfold valueFour
+      omega
+    rw [payload]
+  · rfl
+
+-- The second component counts continuation bytes. The initial byte has
+-- already been removed, even on rejection. Truncation matches no candidate.
+private def decodeHead (a : UInt8) (rest : Bytes) : Option (Nat × Nat) :=
+  if a.toNat < 128 then some (a.toNat, 0)
+  else if a.toNat < 224 then
+    match rest with
+    | b :: _ => (decodeTwo a.toNat b.toNat).map (fun v => (v, 1))
+    | _ => none
+  else if a.toNat < 240 then
+    match rest with
+    | b :: c :: _ => (decodeThree a.toNat b.toNat c.toNat).map (fun v => (v, 2))
+    | _ => none
+  else
+    match rest with
+    | b :: c :: d :: _ => (decodeFour a.toNat b.toNat c.toNat d.toNat).map (fun v => (v, 3))
+    | _ => none
+
+-- Lead tags are disjoint, so each width can be tried in increasing order.
+-- A failed candidate cannot hide a canonical prefix of another width.
+private def canonicalHead (a : UInt8) (rest : Bytes) : Option (Nat × Nat) :=
+  if a.toNat < 128 then some (a.toNat, 0)
+  else if a.toNat < 224 then
+    match rest with
+    | b :: _ => (canonicalTwo a.toNat b.toNat).map (fun v => (v, 1))
+    | _ => none
+  else if a.toNat < 240 then
+    match rest with
+    | b :: c :: _ => (canonicalThree a.toNat b.toNat c.toNat).map (fun v => (v, 2))
+    | _ => none
+  else
+    match rest with
+    | b :: c :: d :: _ => (canonicalFour a.toNat b.toNat c.toNat d.toNat).map (fun v => (v, 3))
+    | _ => none
+
+private theorem headExact (a : UInt8) (rest : Bytes) :
+    decodeHead a rest = canonicalHead a rest := by
+  simp only [decodeHead, canonicalHead, decodeTwoExact, decodeThreeExact, decodeFourExact]
+
+-- Re-encoding takes the disjoint base-64 fields of the scalar. The source
+-- invalid-rune guard is unreachable for values from an accepted prefix.
+private def utf8Digits (v : Nat) : List Nat :=
+  if v < 128 then [v]
+  else if v < 2048 then [192 + v / 64, 128 + v % 64]
+  else if v < 65536 then [224 + v / 4096, 128 + (v / 64) % 64, 128 + v % 64]
+  else [240 + v / 262144, 128 + (v / 4096) % 64, 128 + (v / 64) % 64, 128 + v % 64]
+
+private def utf8Bytes (v : Nat) : Bytes :=
+  (utf8Digits v).map UInt8.ofNat
+
+private theorem byteRoundTrip (a : UInt8) : UInt8.ofNat a.toNat = a := by
+  apply UInt8.toNat_inj.mp
+  simp
+
+private theorem twoInverse {a b v : Nat} (h : canonicalTwo a b = some v) :
+    v < 2048 ∧ utf8Digits v = [a, b] := by
+  simp only [canonicalTwo] at h
+  split at h
+  · rename_i good
+    have eq : valueTwo a b = v := Option.some.inj h
+    rcases good with ⟨lo, hi, cb, min⟩
+    unfold continuation at cb
+    unfold valueTwo at eq min
+    have low : ¬ v < 128 := by omega
+    have high : v < 2048 := by omega
+    have lead : 192 + v / 64 = a := by omega
+    have next : 128 + v % 64 = b := by omega
+    exact ⟨high, by simp only [utf8Digits, ite_eq_right low, ite_eq_left high, lead, next]⟩
+  · cases h
+
+private theorem threeInverse {a b c v : Nat} (h : canonicalThree a b c = some v) :
+    v < 65536 ∧ (v < 55296 ∨ 57344 ≤ v) ∧ utf8Digits v = [a, b, c] := by
+  simp only [canonicalThree] at h
+  split at h
+  · rename_i good
+    have eq : valueThree a b c = v := Option.some.inj h
+    rcases good with ⟨lo, hi, cb, cc, min, nonsurrogate⟩
+    unfold continuation at cb cc
+    unfold valueThree at eq min
+    have low : ¬ v < 128 := by omega
+    have medium : ¬ v < 2048 := by omega
+    have high : v < 65536 := by omega
+    have lead : 224 + v / 4096 = a := by omega
+    have second : 128 + (v / 64) % 64 = b := by omega
+    have third : 128 + v % 64 = c := by omega
+    exact ⟨high, by rwa [← eq], by
+      simp only [utf8Digits, ite_eq_right low, ite_eq_right medium, ite_eq_left high, lead, second, third]⟩
+  · cases h
+
+private theorem fourInverse {a b c d v : Nat} (h : canonicalFour a b c d = some v) :
+    65536 ≤ v ∧ v < 1114112 ∧ utf8Digits v = [a, b, c, d] := by
+  simp only [canonicalFour] at h
+  split at h
+  · rename_i good
+    have eq : valueFour a b c d = v := Option.some.inj h
+    rcases good with ⟨lo, hi, cb, cc, cd, min, max⟩
+    unfold continuation at cb cc cd
+    unfold valueFour at eq min max
+    have small : ¬ v < 128 := by omega
+    have medium : ¬ v < 2048 := by omega
+    have bmp : ¬ v < 65536 := by omega
+    have lead : 240 + v / 262144 = a := by omega
+    have second : 128 + (v / 4096) % 64 = b := by omega
+    have third : 128 + (v / 64) % 64 = c := by omega
+    have fourth : 128 + v % 64 = d := by omega
+    exact ⟨by omega, by omega, by
+      simp only [utf8Digits, ite_eq_right small, ite_eq_right medium, ite_eq_right bmp, lead, second, third, fourth]⟩
+  · cases h
+
+private theorem headInverse {a : UInt8} {rest : Bytes} {v k : Nat}
+    (h : canonicalHead a rest = some (v, k)) :
+    k ≤ rest.length ∧ (k < 3 → v < 65536) ∧ v < 1114112 ∧
+      (v < 55296 ∨ 57344 ≤ v) ∧ utf8Bytes v = a :: rest.take k := by
+  unfold canonicalHead at h
+  split at h
+  · rename_i ascii
+    cases h
+    refine ⟨by omega, by omega, by omega, Or.inl (by omega), ?_⟩
+    simp [utf8Bytes, utf8Digits, ascii]
+  · split at h
+    · cases rest with
+      | nil => cases h
+      | cons b rest =>
+        cases candidate : canonicalTwo a.toNat b.toNat with
+        | none => simp [candidate] at h
+        | some n =>
+          have fields : (n, 1) = (v, k) := by simpa [candidate] using h
+          have scalarEq : n = v := congrArg Prod.fst fields
+          have widthEq : 1 = k := congrArg Prod.snd fields
+          subst n
+          subst k
+          obtain ⟨small, bytes⟩ := twoInverse candidate
+          exact ⟨by simp only [List.length_cons]; omega, by omega, by omega, Or.inl (by omega), by
+            simp [utf8Bytes, bytes, List.take]⟩
+    · split at h
+      · cases rest with
+        | nil => cases h
+        | cons b rest =>
+          cases rest with
+          | nil => cases h
+          | cons c rest =>
+            cases candidate : canonicalThree a.toNat b.toNat c.toNat with
+            | none => simp [candidate] at h
+            | some n =>
+              have fields : (n, 2) = (v, k) := by simpa [candidate] using h
+              have scalarEq : n = v := congrArg Prod.fst fields
+              have widthEq : 2 = k := congrArg Prod.snd fields
+              subst n
+              subst k
+              obtain ⟨small, nonsurrogate, bytes⟩ := threeInverse candidate
+              exact ⟨by simp only [List.length_cons]; omega, fun _ => small, by omega,
+                nonsurrogate, by simp [utf8Bytes, bytes, List.take]⟩
+      · cases rest with
+        | nil => cases h
+        | cons b rest =>
+          cases rest with
+          | nil => cases h
+          | cons c rest =>
+            cases rest with
+            | nil => cases h
+            | cons d rest =>
+              cases candidate : canonicalFour a.toNat b.toNat c.toNat d.toNat with
+              | none => simp [candidate] at h
+              | some n =>
+                have fields : (n, 3) = (v, k) := by simpa [candidate] using h
+                have scalarEq : n = v := congrArg Prod.fst fields
+                have widthEq : 3 = k := congrArg Prod.snd fields
+                subst n
+                subst k
+                obtain ⟨min, max, bytes⟩ := fourInverse candidate
+                exact ⟨by simp only [List.length_cons]; omega, by omega, max, Or.inr (by omega), by
+                  simp [utf8Bytes, bytes, List.take]⟩
+
+private def writeHexDigit (d : Nat) : UInt8 :=
+  (literal "0123456789abcdef").getD d 0
+
+private def hexDigit (d : Nat) : UInt8 :=
+  UInt8.ofNat (if d < 10 then 48 + d else 87 + d)
+
+private theorem hexDigitExact (d : Nat) (h : d < 16) : writeHexDigit d = hexDigit d := by
+  have index : d = 0 ∨ d = 1 ∨ d = 2 ∨ d = 3 ∨ d = 4 ∨ d = 5 ∨ d = 6 ∨ d = 7 ∨
+      d = 8 ∨ d = 9 ∨ d = 10 ∨ d = 11 ∨ d = 12 ∨ d = 13 ∨ d = 14 ∨ d = 15 := by omega
+  rcases index with h0 | h1 | h2 | h3 | h4 | h5 | h6 | h7 |
+      h8 | h9 | h10 | h11 | h12 | h13 | h14 | h15 <;> subst d <;> rfl
+
+private theorem nibbleExact (n : Nat) :
+    writeHexDigit (n % 16) = hexDigit (n % 16) :=
+  hexDigitExact _ (Nat.mod_lt _ (by decide))
+
+-- Shifting right by 12, 8, 4 or 0 and masking with F gives these
+-- four quotient residues. The writer emits the prefix and each byte separately.
+private def unitWrites (u : Nat) : List Bytes :=
+  [[92, 117], [writeHexDigit ((u / 4096) % 16)], [writeHexDigit ((u / 256) % 16)],
+    [writeHexDigit ((u / 16) % 16)], [writeHexDigit (u % 16)]]
+
+private def hexUnit (u : Nat) : Bytes :=
+  let q := u / 16
+  let p := q / 16
+  [92, 117, hexDigit ((p / 16) % 16), hexDigit (p % 16), hexDigit (q % 16), hexDigit (u % 16)]
+
+private theorem unitExact (u : Nat) : (unitWrites u).flatten = hexUnit u := by
+  have h1 : ((u / 16) / 16) = u / 256 := by omega
+  have h2 : (u / 256) / 16 = u / 4096 := by omega
+  simp only [unitWrites, hexUnit, h1, h2, nibbleExact] <;> rfl
+
+private def controlWrites (v : Nat) : List Bytes :=
+  if v = 8 then [[92, 98]]
+  else if v = 12 then [[92, 102]]
+  else if v = 10 then [[92, 110]]
+  else if v = 13 then [[92, 114]]
+  else if v = 9 then [[92, 116]]
+  else [[92, 117, 48, 48], [writeHexDigit ((v / 16) % 16)], [writeHexDigit (v % 16)]]
+
+private def controlBytes (v : Nat) : Bytes :=
+  if v = 8 then [92, 98]
+  else if v = 12 then [92, 102]
+  else if v = 10 then [92, 110]
+  else if v = 13 then [92, 114]
+  else if v = 9 then [92, 116]
+  else hexUnit v
+
+private theorem controlExact (v : Nat) (small : v < 32) :
+    (controlWrites v).flatten = controlBytes v := by
+  unfold controlWrites controlBytes
+  split <;> try rfl
+  split <;> try rfl
+  split <;> try rfl
+  split <;> try rfl
+  split <;> try rfl
+  have zero : (v / 16) / 16 = 0 := by omega
+  simp only [hexUnit, zero, nibbleExact] <;> rfl
+
+private def runeWrites (t : Ranges) (v : Nat) : List Bytes :=
+  if v = 34 ∨ v = 92 then [[92], [UInt8.ofNat v]]
+  else if printable t v then [utf8Bytes v]
+  else if v < 32 then controlWrites v
+  else if v < 65536 then unitWrites v
+  else
+    let d := v - 65536
+    unitWrites (55296 + (d / 1024) % 1024) ++ unitWrites (56320 + d % 1024)
+
+private def quoteSpan (t : Ranges) (v : Nat) (span : Bytes) : Bytes :=
+  if v = 34 then [92, 34]
+  else if v = 92 then [92, 92]
+  else if printable t v then span
+  else if v < 32 then controlBytes v
+  else if v < 65536 then hexUnit v
+  else hexUnit (55296 + (v - 65536) / 1024) ++ hexUnit (56320 + (v - 65536) % 1024)
+
+private theorem spanExact (t : Ranges) (v : Nat) (span : Bytes) (fits : v < 1114112)
+    (encoded : utf8Bytes v = span) : (runeWrites t v).flatten = quoteSpan t v span := by
+  by_cases quote : v = 34
+  · subst v
+    rfl
+  by_cases slash : v = 92
+  · subst v
+    rfl
+  simp only [runeWrites, quoteSpan, quote, slash, false_or, ite_false]
+  split
+  · change utf8Bytes v ++ [] = span
+    simpa only [List.append_nil] using encoded
+  · split
+    · exact controlExact v (by assumption)
+    · split
+      · exact unitExact v
+      · have high : ((v - 65536) / 1024) % 1024 = (v - 65536) / 1024 := by omega
+        rw [high, List.flatten_append, unitExact, unitExact]
+
+private theorem controlBound (v : Nat) : (controlBytes v).length ≤ 6 := by
+  unfold controlBytes
+  split <;> try decide
+  split <;> try decide
+  split <;> try decide
+  split <;> try decide
+  split
+  · decide
+  · exact (Nat.le_refl 6 : 6 ≤ 6)
+
+private theorem spanBound (t : Ranges) (v : Nat) (span : Bytes) (width : span.length ≤ 4) :
+    (quoteSpan t v span).length ≤ (if v < 65536 then 6 else 12) := by
+  by_cases quote : v = 34
+  · subst v
+    change 2 ≤ 6
+    decide
+  by_cases slash : v = 92
+  · subst v
+    change 2 ≤ 6
+    decide
+  by_cases bmp : v < 65536
+  · simp only [quoteSpan, quote, slash, ite_false, ite_eq_left bmp]
+    split
+    · omega
+    · split
+      · exact controlBound v
+      · simp [hexUnit]
+  · simp only [quoteSpan, quote, slash, ite_false, ite_eq_right bmp]
+    split
+    · omega
+    · have large : ¬ v < 32 := by omega
+      simp [large, hexUnit]
+
+private def replacement : Bytes := [239, 191, 189]
+
+-- Length is a fuel for the number of iterations, not an input limit.
+-- A step consumes one byte plus its accepted continuation count.
+private def qBody (t : Ranges) : Nat → Bytes → List Bytes
+  | 0, _ | _, [] => []
+  | fuel + 1, a :: rest =>
+    match decodeHead a rest with
+    | none => replacement :: qBody t fuel rest
+    | some (v, k) => runeWrites t v ++ qBody t fuel (rest.drop k)
+
+private def quoteBody (t : Ranges) : Nat → Bytes → Bytes
+  | 0, _ | _, [] => []
+  | fuel + 1, a :: rest =>
+    match canonicalHead a rest with
+    | none => [239, 191, 189] ++ quoteBody t fuel rest
+    | some (v, k) => quoteSpan t v (a :: rest.take k) ++ quoteBody t fuel (rest.drop k)
+
+private def qWrites (t : Ranges) (x : Bytes) : List Bytes :=
+  [[34]] ++ qBody t x.length x ++ [[34]]
+
+private def quoted (t : Ranges) (x : Bytes) : Bytes :=
+  [34] ++ quoteBody t x.length x ++ [34]
+
+private theorem bodyExact (t : Ranges) (fuel : Nat) (x : Bytes) (enough : x.length ≤ fuel) :
+    (qBody t fuel x).flatten = quoteBody t fuel x ∧
+      (quoteBody t fuel x).length ≤ 6 * x.length := by
+  induction fuel generalizing x with
+  | zero =>
+    cases x with
+    | nil => exact ⟨rfl, Nat.le_refl 0⟩
+    | cons a rest => simp at enough
+  | succ fuel ih =>
+    cases x with
+    | nil => exact ⟨rfl, Nat.le_refl 0⟩
+    | cons a rest =>
+      simp only [List.length_cons] at enough
+      have restFuel : rest.length ≤ fuel := by omega
+      simp only [qBody, quoteBody, headExact]
+      cases step : canonicalHead a rest with
+      | none =>
+        obtain ⟨equal, bound⟩ := ih rest restFuel
+        refine ⟨?_, ?_⟩
+        · change replacement ++ (qBody t fuel rest).flatten =
+            [239, 191, 189] ++ quoteBody t fuel rest
+          rw [equal, replacement]
+        · simp only [List.length_append, List.length_cons, List.length_nil]
+          omega
+      | some p =>
+        obtain ⟨v, k⟩ := p
+        obtain ⟨hasBytes, small, fits, _, inverse⟩ := headInverse step
+        have suffixLength : (rest.drop k).length = rest.length - k := by simp
+        have suffixFuel : (rest.drop k).length ≤ fuel := by omega
+        obtain ⟨equal, bound⟩ := ih (rest.drop k) suffixFuel
+        have spanWidth : (a :: rest.take k).length ≤ 4 := by
+          rw [← inverse]
+          simp only [utf8Bytes, List.length_map, utf8Digits]
+          split
+          · exact (by decide : 1 ≤ 4)
+          split
+          · exact (by decide : 2 ≤ 4)
+          split
+          · exact (by decide : 3 ≤ 4)
+          · exact Nat.le_refl 4
+        have cost := spanBound t v (a :: rest.take k) spanWidth
+        have charge : (quoteSpan t v (a :: rest.take k)).length ≤ 6 * (k + 1) := by
+          by_cases short : k < 3
+          · rw [ite_eq_left (small short)] at cost
+            omega
+          · split at cost <;> omega
+        refine ⟨?_, ?_⟩
+        · rw [List.flatten_append, spanExact t v _ fits inverse, equal]
+        · simp only [List.length_append, List.length_cons]
+          omega
+
+private theorem qExact (t : Ranges) (x : Bytes) :
+    (qWrites t x).flatten = quoted t x ∧ (quoted t x).length ≤ 2 + 6 * x.length := by
+  obtain ⟨equal, bound⟩ := bodyExact t x.length x (Nat.le_refl _)
+  constructor
+  · simp [qWrites, quoted, List.flatten_append, equal]
+  · simp only [quoted, List.length_append, List.length_cons, List.length_nil]
+    omega
+
+private theorem identifierBody (t : Ranges) (fuel : Nat) (x : Bytes)
+    (enough : x.length ≤ fuel) (id : x.all idByte = true) : quoteBody t fuel x = x := by
+  induction fuel generalizing x with
+  | zero =>
+    cases x with
+    | nil => rfl
+    | cons a rest => simp at enough
+  | succ fuel ih =>
+    cases x with
+    | nil => rfl
+    | cons a rest =>
+      simp only [List.all_cons, Bool.and_eq_true] at id
+      have good := id.1
+      simp only [idByte, decide_eq_true_eq] at good
+      have ascii : a.toNat < 128 := by omega
+      have latin : a.toNat ≤ 255 := by omega
+      have quote : a.toNat ≠ 34 := by omega
+      have slash : a.toNat ≠ 92 := by omega
+      have print : printable t a.toNat = true := by
+        simp only [printable, ite_eq_left latin, decide_eq_true_eq]
+        exact Or.inl ⟨by omega, by omega⟩
+      have restFuel : rest.length ≤ fuel := by
+        simp only [List.length_cons] at enough
+        omega
+      simp [quoteBody, canonicalHead, ascii, quoteSpan, quote, slash, print,
+        ih rest restFuel id.2]
+
+private theorem identifierQuoted (t : Ranges) (x : Bytes) (id : identifier x = true) :
+    (qWrites t x).flatten = [34] ++ x ++ [34] := by
+  simp only [identifier, Bool.and_eq_true] at id
+  rw [(qExact t x).1, quoted, identifierBody t x.length x (Nat.le_refl _) id.2]
+
+-- Actual utf8.valid_string success corresponds to this predicate through
+-- the accepted prefix ranges above. Inputs.utf8Valid remains abstract in D.
+private inductive CanonicalUtf8 : Bytes → Prop where
+  | empty : CanonicalUtf8 []
+  | next {a rest v k} : canonicalHead a rest = some (v, k) →
+      CanonicalUtf8 (rest.drop k) → CanonicalUtf8 (a :: rest)
+
+-- A certificate for a wholly canonical input gives a successful decode at
+-- each step of the native-style scan, including a literal U+FFFD at width 3.
+private inductive DecodesWithoutReplacement : Bytes → Prop where
+  | empty : DecodesWithoutReplacement []
+  | next {a rest v k} : decodeHead a rest = some (v, k) →
+      DecodesWithoutReplacement (rest.drop k) → DecodesWithoutReplacement (a :: rest)
+
+private theorem validUtf8Decodes {x : Bytes} (valid : CanonicalUtf8 x) :
+    DecodesWithoutReplacement x := by
+  induction valid with
+  | empty => exact .empty
+  | next head _ ih => exact .next ((headExact _ _).trans head) ih
+
+private def writeDecimalDigit (d : Nat) : UInt8 :=
+  (literal "0123456789").getD d 0
+
+private def decimalDigit (d : Nat) : UInt8 :=
+  UInt8.ofNat (48 + d)
+
+private theorem decimalDigitExact (d : Nat) (h : d < 10) :
+    writeDecimalDigit d = decimalDigit d := by
+  have index : d = 0 ∨ d = 1 ∨ d = 2 ∨ d = 3 ∨ d = 4 ∨
+      d = 5 ∨ d = 6 ∨ d = 7 ∨ d = 8 ∨ d = 9 := by omega
+  rcases index with h0 | h1 | h2 | h3 | h4 | h5 | h6 | h7 | h8 | h9 <;> subst d <;> rfl
+
+private def pairDigits (n : Nat) : Bytes :=
+  [writeDecimalDigit (n / 10), writeDecimalDigit (n % 10)]
+
+private def leadingDigits (n : Nat) : Bytes :=
+  if 10 ≤ n then pairDigits n else [writeDecimalDigit n]
+
+-- The base-100 loop prepends the leading group to the suffix pair. With
+-- 1 ≤ n ≤ 1000 the loop has at most one iteration and the final group fits
+-- in two slots. These are the populated bytes at the end of the scratch.
+private def integerSuffix (n : Nat) : Bytes :=
+  if 100 ≤ n then leadingDigits (n / 100) ++ pairDigits (n % 100)
+  else leadingDigits n
+
+private def nWrites (n : Int) : Option Bytes :=
+  if 1 ≤ n ∧ n ≤ 1000 then some ((integerSuffix n.toNat).take 40) else none
+
+-- Independent decimal specification. Divide by ten until the leading
+-- digit, emitting remainders in reverse order of discovery.
+private def decimalLoop : Nat → Nat → Bytes
+  | 0, _ => []
+  | fuel + 1, n =>
+    if n < 10 then [decimalDigit n]
+    else decimalLoop fuel (n / 10) ++ [decimalDigit (n % 10)]
+
+private def decimal (n : Nat) : Bytes :=
+  decimalLoop (n + 1) n
+
+private theorem leadingExact (fuel n : Nat) (h : n < 100) :
+    leadingDigits n = decimalLoop (fuel + 2) n := by
+  by_cases small : n < 10
+  · have first : ¬ 10 ≤ n := by omega
+    simp only [leadingDigits, ite_eq_right first, decimalLoop, ite_eq_left small, decimalDigitExact n small]
+  · have first : 10 ≤ n := by omega
+    have tens : n / 10 < 10 := by omega
+    have ones : n % 10 < 10 := by omega
+    simp only [leadingDigits, ite_eq_left first, pairDigits, decimalLoop, ite_eq_right small, ite_eq_left tens,
+      decimalDigitExact _ tens, decimalDigitExact _ ones] <;> rfl
+
+private theorem lastPair (fuel n : Nat) (h : 100 ≤ n) :
+    decimalLoop (fuel + 2) n =
+      decimalLoop fuel (n / 100) ++
+        [decimalDigit ((n % 100) / 10), decimalDigit ((n % 100) % 10)] := by
+  have first : ¬ n < 10 := by omega
+  have second : ¬ n / 10 < 10 := by omega
+  have q : (n / 10) / 10 = n / 100 := by omega
+  have tens : (n / 10) % 10 = (n % 100) / 10 := by omega
+  have ones : n % 10 = (n % 100) % 10 := by omega
+  simp only [decimalLoop, ite_eq_right first, ite_eq_right second, q, tens, ones, List.append_assoc] <;> rfl
+
+private theorem suffixExact (n : Nat) (lo : 1 ≤ n) (hi : n ≤ 1000) :
+    integerSuffix n = decimal n := by
+  by_cases paired : 100 ≤ n
+  · have fuel : n + 1 = (n - 3 + 2) + 2 := by omega
+    have lead : n / 100 < 100 := by omega
+    have tens : (n % 100) / 10 < 10 := by omega
+    have ones : (n % 100) % 10 < 10 := by omega
+    rw [integerSuffix, ite_eq_left paired, decimal, fuel, lastPair _ _ paired,
+      ← leadingExact (n - 3) _ lead]
+    simp only [pairDigits, decimalDigitExact _ tens, decimalDigitExact _ ones]
+  · have fuel : n + 1 = (n - 1) + 2 := by omega
+    have lead : n < 100 := by omega
+    rw [integerSuffix, ite_eq_right paired, decimal, fuel]
+    exact leadingExact _ _ lead
+
+private theorem leadingLength (n : Nat) :
+    1 ≤ (leadingDigits n).length ∧ (leadingDigits n).length ≤ 2 := by
+  unfold leadingDigits
+  split
+  · exact (by decide : 1 ≤ 2 ∧ 2 ≤ 2)
+  · exact (by decide : 1 ≤ 1 ∧ 1 ≤ 2)
+
+private theorem suffixLength (n : Nat) :
+    1 ≤ (integerSuffix n).length ∧ (integerSuffix n).length ≤ 4 := by
+  unfold integerSuffix
+  split
+  · obtain ⟨lo, hi⟩ := leadingLength (n / 100)
+    simp only [List.length_append, pairDigits, List.length_cons, List.length_nil]
+    constructor <;> omega
+  · obtain ⟨lo, hi⟩ := leadingLength n
+    exact ⟨lo, by omega⟩
+
+-- Write indices are in 136..139, and the exact populated suffix fits the
+-- 40-byte copy target. There is no sign, prefix, or terminator in the view.
+private theorem integerStorage (n : Nat) :
+    136 ≤ 140 - (integerSuffix n).length ∧
+      140 - (integerSuffix n).length ≤ 139 ∧
+      1 ≤ (integerSuffix n).length ∧ (integerSuffix n).length ≤ 4 := by
+  obtain ⟨lo, hi⟩ := suffixLength n
+  exact ⟨by omega, by omega, lo, hi⟩
+
+private theorem copyWhole (xs : Bytes) (room : Nat) (fits : xs.length ≤ room) :
+    xs.take room = xs := by
+  induction xs generalizing room with
+  | nil => cases room <;> rfl
+  | cons a xs ih =>
+    cases room with
+    | zero => simp at fits
+    | succ room =>
+      have enough : xs.length ≤ room := by
+        simp only [List.length_cons] at fits
+        omega
+      change a :: xs.take room = a :: xs
+      rw [ih room enough]
+
+private theorem nExact (n : Int) (lo : 1 ≤ n) (hi : n ≤ 1000) :
+    nWrites n = some (decimal n.toNat) ∧
+      1 ≤ (decimal n.toNat).length ∧ (decimal n.toNat).length ≤ 4 := by
+  have natLo : 1 ≤ n.toNat := by omega
+  have natHi : n.toNat ≤ 1000 := by omega
+  obtain ⟨_, _, lenLo, lenHi⟩ := integerStorage n.toNat
+  have copyFits : (integerSuffix n.toNat).length ≤ 40 := by omega
+  have copy := copyWhole (integerSuffix n.toNat) 40 copyFits
+  have exactSuffix := suffixExact n.toNat natLo natHi
+  refine ⟨by rw [nWrites, ite_eq_left ⟨lo, hi⟩, copy, exactSuffix], ?_⟩
+  rw [← exactSuffix]
+  exact ⟨lenLo, lenHi⟩
+
+private def scalar (t : Ranges) : Codec :=
+  ⟨fun x => some (qWrites t x).flatten, nWrites⟩
+
+private def specifiedScalar (t : Ranges) : Codec :=
+  ⟨fun x => some (quoted t x),
+    fun n => if 1 ≤ n ∧ n ≤ 1000 then some (decimal n.toNat) else none⟩
+
+private theorem scalarAgrees (t : Ranges) : scalar t = specifiedScalar t := by
+  have str : (fun x => some (qWrites t x).flatten) = fun x => some (quoted t x) := by
+    funext x
+    rw [(qExact t x).1]
+  have num : nWrites =
+      fun n => if 1 ≤ n ∧ n ≤ 1000 then some (decimal n.toNat) else none := by
+    funext n
+    by_cases guard : 1 ≤ n ∧ n ≤ 1000
+    · rw [ite_eq_left guard]
+      exact (nExact n guard.1 guard.2).1
+    · simp [nWrites, guard]
+  unfold scalar specifiedScalar
+  rw [str, num]
+
+private theorem savedAtoms {V : Type} {u : Inputs V} {v : View V}
+    {s : Selection Options} {r : Request R} (t : Ranges)
+    (saved : D (upstream u) v s r) : AtomsOK (scalar t) r := by
+  obtain ⟨op, _, operation, valid, sink⟩ := savedGuard saved
+  have facts := savedFacts operation valid sink
+  have string (x : Bytes) : StringOK (scalar t) x := by
+    obtain ⟨equal, bound⟩ := qExact t x
+    exact ⟨quoted t x, congrArg some equal, bound⟩
+  refine ⟨string r.tail.id, ?_, fun _ => string r.tail.cursor,
+    fun _ => string r.tail.destination⟩
+  intro positive
+  have limit : r.tail.size ≤ 1000 := by
+    by_cases tasks : op = .tasksList
+    · have page : 0 ≤ r.tail.size ∧ r.tail.size ≤ 1000 := by
+        simpa only [paging, ite_eq_left tasks] using facts.page
+      exact page.2
+    · have noSize := (noPage facts tasks).1
+      omega
+  have lo : 1 ≤ r.tail.size := by omega
+  exact ⟨decimal r.tail.size.toNat, (nExact r.tail.size lo limit).1,
+    (nExact r.tail.size lo limit).2⟩
+
+private theorem savedScalarImage {V : Type} {u : Inputs V} {v : View V}
+    {s : Selection Options} {r : Request R} (t : Ranges)
+    (saved : D (upstream u) v s r) :
+    ∃ op i b, r.readerOp = some op ∧ ByteWitness (upstream u) r s.fields op i ∧
+      buildVars u (scalar t) r = some b ∧ varImage (scalar t) r = some b ∧
+      buildVars u (specifiedScalar t) r = some b ∧ varImage (specifiedScalar t) r = some b ∧
+      0 < b.length ∧ b.length ≤ 65536 := by
+  obtain ⟨op, i, b, operation, doc, built, image, positive, bounded⟩ :=
+    generatedDocumentAndVariables saved (savedAtoms t saved)
+  have eq := scalarAgrees t
+  refine ⟨op, i, b, operation, doc, built, image, ?_, ?_, positive, bounded⟩
+  · rwa [← eq]
+  · rwa [← eq]
+
+-- Same reviewed saved domain and hand-authored image literals. No fixture
+-- scalar substitutions are used. These ASCII cases are uniform in t.
+private theorem scalarFixtureImage (t : Ranges) (f : Fixture) :
+    varImage (scalar t) (fixtureRequest f) = some (fixtureBytes f) := by
+  rw [scalarAgrees]
+  cases f <;> rfl
+
+private theorem scalarLiteralFixtures (t : Ranges) (f : Fixture) :
+    D (upstream fixtureInputs) (fixtureView f) (fixtureSelection f) (fixtureRequest f) ∧
+      buildVars fixtureInputs (scalar t) (fixtureRequest f) = some (fixtureBytes f) ∧
+      varImage (scalar t) (fixtureRequest f) = some (fixtureBytes f) := by
+  have saved := concreteSaved f
+  have image := scalarFixtureImage t f
+  -- Reuse builder correspondence instead of reducing every buffer append.
+  obtain ⟨b, built, observed, _, _⟩ := generatedVariableImage saved (savedAtoms t saved)
+  have bytes : b = fixtureBytes f := Option.some.inj (observed.symm.trans image)
+  exact ⟨saved, built.trans (congrArg some bytes), image⟩
+
+-- The abstract validity predicate in D can admit a malformed cursor.
+-- A production text check rejects it, but the Q lemma still models its bytes.
+private def malformedOptions : Options :=
+  { fixtureOptions .tasksCursor with
+    value := fun k => if k = .cursor then [255] else (fixtureOptions .tasksCursor).value k }
+
+private def malformedSelection : Selection Options :=
+  { fixtureSelection .tasksCursor with
+    parsed := { fixtureParsed .tasksCursor with tail := malformedOptions } }
+
+private def malformedInputs : Inputs Fixture :=
+  { fixtureInputs with
+    selectRest := fun _ => some malformedSelection.parsed
+    utf8Valid := fun _ => true }
+
+private def malformedRequest : Request R :=
+  ⟨some .tasksList, { fixtureTail .tasksCursor with cursor := [255] }⟩
+
+private theorem malformedSaved (t : Ranges) :
+    D (upstream malformedInputs) (fixtureView .tasksCursor) malformedSelection malformedRequest ∧
+    (scalar t).str malformedRequest.tail.cursor = some [34, 239, 191, 189, 34] := by
+  have selected : wrikeSelection (upstream malformedInputs) (fixtureView .tasksCursor) =
+      some malformedSelection := rfl
+  have requested : directRequest (upstream malformedInputs) malformedSelection =
+      some malformedRequest := rfl
+  exact ⟨⟨selected, rfl, requested⟩, rfl⟩
+
+-- Literal controls for both encodings. This small table is a mathematical
+-- witness only. It does not stand in for the complete audited print table.
+private def witnessRanges : Ranges :=
+  [(233, 233), (837, 837), (65533, 65533), (128512, 128512)]
+
+private theorem quoteLiteralWitnesses :
+    (qWrites witnessRanges [34, 92, 47, 39, 32, 60, 62, 38]).flatten =
+      literal "\"\\\"\\\\/' <>&\"" ∧
+    (qWrites witnessRanges [8, 12, 10, 13, 9, 31, 127]).flatten =
+      literal "\"\\b\\f\\n\\r\\t\\u001f\\u007f\"" ∧
+    (qWrites witnessRanges [194, 160, 195, 169, 204, 128, 205, 133, 226, 128, 168,
+      226, 128, 169, 239, 187, 191]).flatten =
+      literal "\"\\u00a0" ++ [195, 169] ++ literal "\\u0300" ++ [205, 133] ++
+        literal "\\u2028\\u2029\\ufeff\"" ∧
+    (qWrites witnessRanges [240, 159, 152, 128, 244, 143, 191, 191]).flatten =
+      [34, 240, 159, 152, 128] ++ literal "\\udbff\\udfff\"" ∧
+    (qWrites witnessRanges [237, 160, 128, 239, 191, 189, 194, 65, 244, 144, 128, 128]).flatten =
+      [34, 239, 191, 189, 239, 191, 189, 239, 191, 189, 239, 191, 189, 239, 191, 189,
+        65, 239, 191, 189, 239, 191, 189, 239, 191, 189, 239, 191, 189, 34] ∧
+    (qWrites [] [239, 191, 189, 255, 240, 159]).flatten =
+      literal "\"\\ufffd" ++ [239, 191, 189, 239, 191, 189, 239, 191, 189, 34] :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+private theorem numberLiteralWitnesses :
+    nWrites (-1) = none ∧ nWrites 0 = none ∧ nWrites 1 = some (literal "1") ∧
+    nWrites 9 = some (literal "9") ∧ nWrites 10 = some (literal "10") ∧
+    nWrites 42 = some (literal "42") ∧ nWrites 99 = some (literal "99") ∧
+    nWrites 100 = some (literal "100") ∧ nWrites 101 = some (literal "101") ∧
+    nWrites 109 = some (literal "109") ∧ nWrites 110 = some (literal "110") ∧
+    nWrites 999 = some (literal "999") ∧ nWrites 1000 = some (literal "1000") ∧
+    nWrites 1001 = none :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+end WrikeVariables

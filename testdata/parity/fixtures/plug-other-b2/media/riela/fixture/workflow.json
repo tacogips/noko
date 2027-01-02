@@ -1,1 +1,0 @@
-{"workflowId": "fixture", "description": "Synthetic media", "entryStepId": "s", "nodes": [{"id": "video", "addon": {"name": "riela/video-frames", "version": "1", "config": {"options": {"intervalSeconds": 1, "path": "{{mediaPath}}"}}}}], "steps": [{"id": "s", "nodeId": "video", "role": "worker"}], "defaults": {"maxLoopIterations": 3, "nodeTimeoutMs": 30000}}

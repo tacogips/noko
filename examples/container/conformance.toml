@@ -1,5 +1,0 @@
-scope = "in-scope"
-argv = ["run", "{bundle}", "--output", "json"]
-expected_exit = 125
-expected_stdout_json_subset = {}
-mocks = []

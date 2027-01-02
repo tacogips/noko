@@ -1,2 +1,0 @@
-scope = "excluded"
-reason = "macOS cannot nest the network-isolation sandbox and the plugin's own sandbox."

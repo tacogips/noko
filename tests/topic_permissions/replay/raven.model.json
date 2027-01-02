@@ -1,0 +1,7 @@
+{
+  "spec": "odin/topiccli/permission.qnt",
+  "module": "permission",
+  "package": "main",
+  "prefix": "permission",
+  "action": {"var": "input"}
+}

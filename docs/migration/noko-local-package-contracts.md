@@ -1,0 +1,116 @@
+# Local workflow packages
+
+First design only. Independent read-only design review must explicitly approve this contract before implementation. Keep unresolved evidence open.
+
+## Checked scope
+
+At `a5e62e1aa6e2420f1a24de437dcba95ebf516340`, `catalog_rows.rs` supplies the option sets. `src/commands/work/package.rs` parses them. Its `local.rs` emits lock entries and its `support.rs` resolves typed paths. The installed reader in `crates/core/noko-pkg` adds separate admission checks. A historical list row alone proves no installation. The stricter offline rules below govern this port.
+
+Add one exact family dispatch in `odin/cmd/noko/main.odin` alongside `searchcli.process_main` before fallback. Claim only `Cli.package.init`, `Cli.package.validate`, `Cli.package.list` and `Cli.package.status`. Leave root help, operator tables, workflow validation, other routes, proofs and gitlinks intact.
+
+* `odin/pkgview` owns typed manifest, definition, requirement, lock, receipt and loop facts. It owns pure selection, readiness and commit decisions. No filesystem, CLI, transport, database, provider or test imports.
+* `odin/pkgcli` owns argv, local capture, init publication and rendering in separate files. Import pkgview. Keep handles, codecs and staging private. Expose a synchronous command boundary. Borrow argv and capture slices only during the call. Clone retained data with the caller allocator. Give owned results one release operation. Defer cleanup on every exit. Check size arithmetic before allocation. Subtract lengths in an int local before conversion to size_t.
+
+## Command contract
+
+Use `noko package` followed by one verb. All four accept `--output text|json`. Default to text. Accept separate values and nonempty attached values. Reject short options, missing values, attached booleans, removed `--workflow-definition-dir`, cross-verb flags and repeated singletons before I/O. Usage exits 2. Preserve `unknown option --NAME`, `duplicate package option` and `invalid package output format`. Reject `table` even though the old renderer has a branch for it.
+
+| Verb | Operands and extra flags | Successful output |
+| --- | --- | --- |
+| init | DIR, `--package-name NAME`, `--overwrite` | Resolved directory or JSON with directory and name |
+| validate | PATH | Space-separated name, version and computed digest or JSON with digest, name and version |
+| list | No operand | Ordered lock rows |
+| status | Optional exact package name | Same rows after name selection |
+
+List and status accept `--scope project|user`, `--all`, repeated `--tag` and `--backend`, `--registry`, `--refresh` and `--limit`. All overrides scope and visits project then user. Default to project. Validate limit as a checked unsigned machine integer. Zero selects nothing. Visit each scope in ascending byte order of lock keys. Preserve equal names across scopes. Apply exact name then matching discovery membership by package name then one global truncation. Never take a per-scope limit. Validate evidence before filtering.
+
+`--tag`, `--backend` or `--registry` requires offline discovery as defined below. Unfiltered reads never open registry files. Always refuse `--refresh` with exit 1 and `package: unsupported package option: --refresh`, before any evidence read. Never substitute lock registry strings or guessed tags. Never populate caches, migrate user locks, repair transactions or initialize a database. Preserve evidenced sync hints in scope order as optional `syncWarnings` or stderr `package: warning (SCOPE): HINT`. Do not fabricate hints.
+
+## Offline discovery filters
+
+These rules follow the pinned `search.rs`, `registries.rs` and `index.rs`. Filtered list and status are supported. They only read local files. A scope whose `.noko/packages` store is absent stays empty and skips discovery.
+
+The config root is cwd for project scope and HOME for user scope. Read `.noko/workflow-packages/registries.json` there. Read `.riela/workflow-packages/registries.json` only when the first file is absent. Cap the config at 1 MiB. No config means no registries. The config is `{"registries":[...]}`. Each entry has `id`, `url`, optional `defaultBranch` with default `main`, and optional `localPath`, `registeredAt` and `updatedAt`. IDs are unique, at most 80 bytes, start with an ASCII letter or digit and then use ASCII letters, digits or `._-`. A URL must be `https://github.com/<owner>/<repo>`. A trailing slash and a `.git` suffix are accepted. Branch segments are checked as the reference does. Keep the reference errors for invalid ID, duplicate ID, invalid URL and invalid branch.
+
+`--registry` takes an exact configured ID and selects only that entry. An unknown ID fails with `package registry not found: ID`. A value in GitHub URL form selects by owner and repository, ignoring ASCII case. An unregistered URL uses ID `github-OWNER-REPO`. Without `--registry`, select every configured entry in config order.
+
+Each selected entry has ordered candidate roots. First is `localPath` resolved against the config root. Second is the config root path with `-packages` appended. Third is `HOME/.noko/registries/ID`. Standardize paths lexically and visit each distinct path once across all entries. Follow no links. Every present root contributes. An absent root contributes nothing. A root with `registry-index.json` uses only that file. A root with a `packages` directory and no index is an unsupported registry root and fails the command. A wrong entry type fails.
+
+Cap an index at 16 MiB and 100000 packages. It needs a `packages` array. Each record needs a valid package `name` and a `directory` that is `.` or a safe relative path without backslashes, colons or controls. `tags` and `backends` default to empty. Type check every known field of the pinned `IndexPackage`. Ignore unknown keys in config and index. Reject duplicate keys.
+
+Concatenate records in root order. Keep the first record for each tuple of registry ID, name and directory. Then keep a record only when both conditions hold. No tag was requested or any requested tag equals any record tag. No backend was requested or any requested backend equals any record backend. Both comparisons use Unicode lowercase. Refuse U+0130 and U+03A3 in compared values as unsupported because their full lowercase mapping is special. A status name further requires exact record name equality. A lock entry stays only when a kept record has exactly its name. Discovery never adds rows or changes row content. No match gives the normal empty report.
+
+Include each config file, candidate root presence and index identity and bytes in the recheck before emission.
+
+Emit one newline per line and compact recursively key-sorted JSON. Text rows are name, tab and version. JSON is `{"packages":[...]}` with complete decoded lock entries. Preserve array order on display. Empty status emits zero text bytes or `{"packages":[]}`. Empty list emits `no packages found` or `{"command":"list","dryRun":false,"message":"no packages found","packages":[],"scope":"package"}` for the package group. No invented readiness fields.
+
+Success exits 0. Command failures exit 1 with `package: ERROR` on stderr and no success report. Preserve `expected one package argument` for init or validate arity, `unexpected package argument` for excess list or status operands and `scope must be project or user`. Keep missing, invalid, incompatible, unsupported, changed and interrupted outcomes distinct. Bound diagnostics. Never dump captured bytes. Buffer before emission and fail on short writes.
+
+## Init and validation
+
+Resolve typed arguments from canonical cwd. Resolve on disk only the prefix through the last `..`. Append the suffix unchanged. Report `cannot resolve '..' in path` for an absent prefix. Check each remaining component without following links. Declared manifest paths must be safe relative components. Reject parent traversal, absolute paths, backslashes, colons and controls. Allow `.` for root selections. Keep Unicode path bytes intact.
+
+Only explicit init may create. Require an explicitly selected absent leaf under an existing parent or a verified empty directory. Refuse cwd, ancestors, repository roots, links, special entries and any existing content. Preserve `missing package name`, `invalid package name` and `manifest exists; use --overwrite` on the historical no-flag collision. Recognize overwrite but refuse replacement. Historical init wrapped a populated workflow and could rename by overwrite. Both are outside this authority.
+
+Use the option or destination basename. Match `^(?:@[a-z0-9][a-z0-9._-]{0,79}/)?[a-z0-9][a-z0-9._-]{0,79}$`. For an empty start propose a separate inert `workflow.json` with `{"id":"example","nodes":[]}` as in the typed path fixture. Write sorted pretty `noko-package.json` with name, version `0.1.0`, workflowDirectory `.` and integrity. Compute the final digest by inspecting staged bytes. Never publish the placeholder. Reopen and validate the pair before success.
+
+Use exclusive creation and a pinned parent. Publish an absent target by atomic no-replace after flushing. In an existing empty target publish the manifest last as commit marker. Recheck identity, expected contents and authority before commit. Flush files and directory. Roll back only proven owned entries on handled failure. A crash residue without a complete valid pair is incomplete. Refuse it on retry. Never sweep leftovers or replace a competing file. After commit report uncertain durability or output failure explicitly. Never undo another writer's work.
+
+Validate one directory snapshot. Require exactly one root manifest. Both `noko-package.json` and `riela-package.json` give `DUPLICATE_MANIFEST`. Neither gives missing manifest. Reject duplicate JSON keys, alias collisions, unknown fields, wrong types, invalid UTF-8 and oversized reads. Cap manifests and locks at 16 MiB each. Bound traversal, depth, counts and total bytes. Fail on truncation. Keep `INVALID_MANIFEST` reasons including missing or empty version, missing integrity, invalid integrity and unsafe package-relative path.
+
+Decode the camelCase WorkflowManifest schema. Default kind to workflow. Keep optional metadata presence, including empty arrays. Distinguish string workflow selections from display-only details. Resolve `workflow`, `workflows` and `workflowDirectory` against real definitions. Cover root `workflow.json` and `flows/example/workflow.json`. Require checked workflow IDs and nodes from authored bytes. Reject missing definitions, duplicate IDs or paths and unsupported captures. A package name never supplies a workflow ID.
+
+Require Noko version and explicit sha256 algorithm or its digestAlgorithm alias, format `noko-pkg-sha256-v1` and `sha256:` plus 64 hex digits. Normalize manifest hex to lowercase. Compare the recomputed package digest. Never upgrade bare Riela digests or MD5 to v1.
+
+## Package digest v1
+
+This is the framing of `crates/core/noko-pkg/src/integrity.rs` at the pinned commit. SHA-256 covers these bytes. All lengths and counts are unsigned 64-bit big endian. `\0` is one zero byte.
+
+```text
+"noko-pkg-sha256-v1\0meta\0"
+u64_be(len(meta))  meta
+"files\0"  u64_be(file_count)
+for each framed file
+    "file\0"  u64_be(len(path))  path  u8(mode & 0o100 != 0)  u64_be(len(content))  content
+```
+
+The result is `sha256:` plus 64 lowercase hex digits.
+
+`meta` is compact JSON of `{"packageShape":"workflow","workflowManifest":M}`. Object keys sort by UTF-8 bytes at every depth. Array order is preserved. No trailing newline is added. Strings escape only quote, backslash and controls. Use the short escapes for backspace, tab, newline, form feed and carriage return and lowercase `\u00xx` for other controls. Slash and non-ASCII text stay raw. Integers are plain decimal.
+
+`M` is the typed manifest serialized again, never the authored bytes. Remove `integrity`, `checksum` and `checksumAlgorithm`. Always include `kind`. Rename `minimumRielaVersion` to `minNokoVersion` and `addons` to `plugins`. An object in `environmentVariables` always includes `required` with default true and `secret` with default false. A string entry stays a string. Omit absent optional fields. An explicit null optional field counts as absent, except that null `tags` or `kind` is invalid. Keep empty arrays. Other nested types follow the pinned `manifest.rs` field names and presence rules. A top level `plugins` or `addons` field is unsupported here, even when empty. Package validation and installed reads refuse it with `unsupported top level plugin list`. `workflow manifest validate` follows its own contract and may admit the same bytes. Lock entry plugin pins and nested data with these names are unaffected.
+
+Walk the whole tree. Every entry must be a directory or regular file, including entries under ignored names. A name equal to `.DS_Store`, `__MACOSX`, `.git`, `.hg` or `.svn` excludes itself and all descendants. Every relative path, ignored or not, has nonempty components other than `.` and `..`, has no backslash or NUL and is at most 4096 bytes before and after NFC. Two included entries with the same NFC path are an error. Framed files are all included regular files except a manifest at the package root. Root manifest names are `noko-package.json`, `riela-package.json` and `noko-plugin.toml`. Nested files with those names are framed. A root `noko-plugin.toml` means a combined package and is unsupported. `path` is the NFC UTF-8 relative path with `/` separators. Order files by those bytes.
+
+Limits are 100000 visited entries, directory depth 128, 1 GiB per included file and 4 GiB in total. These bound the inventory. Stream file content and never hold it all in memory.
+
+`pkgview` owns the pure framing over already normalized paths. `pkgcli` owns the walk and NFC. NFC uses CoreFoundation in a Darwin file. Other targets refuse non-ASCII inventory paths as unsupported.
+
+The pinned test `workflow_vector_and_nfc_collision` supplies an independent vector. Metadata is `{"kind":"workflow","name":"fixture","version":"1.0.0","workflowDirectory":"flows"}`. Files are non-executable `café.txt` containing `hello\n`, executable `bin/list` containing `fixture\n` and non-executable `empty` with no bytes. The digest must be `sha256:49a7cf87893d3073faee8168e724f52cce3e96084ab2ac806eb736a8e32f79a2`. Adding the decomposed spelling of `café.txt` must fail. Check both through the pure boundary because the default macOS filesystem cannot hold both spellings.
+
+## Installed evidence and readiness
+
+Project storeRoot is `cwd/.noko/packages` with lockRoot at cwd. User storeRoot is `HOME/.noko/packages` with lockRoot at `HOME/.noko`. Never search ancestors or change roots. A never-used scope is empty. Refuse a nonempty lock without its store or incomplete installation evidence. Under the existing shared `.packages.lock` guard refuse `.pkg-txn.json`. Select `noko-lock.json` before `riela-lock.json` at lockRoot. Never fall through a malformed winner.
+
+1. Strictly decode lockfileVersion 1, generatedBy and packages. Require unique keys equal to entry names. Keep name, version, kind, registry, branch, integrity, checksum fields, source, dependencies and plugins. Decode addons as plugins. Default omitted arrays to empty. Preserve source kind, reference, gitRevision and archive digest fields as data only. Recognize Source, Archive, Installed, Registry and GitHub. Never follow source references.
+2. Derive the filesystem key by upper-case percent encoding outside ASCII letters, digits and `._-`. Bind `storeRoot/key` and `storeRoot/.pkg-admissions/key.json`. Check exact names, owner-private receipt directory and regular single-link receipt owned by effective uid. Require canonical compact sorted envelope bytes, schemaVersion 1 and digest equal to SHA-256 of canonical record bytes. Both envelope digest and lockEntryDigest are 32-byte arrays. Fingerprint the canonical typed lock entry after sorting dependencies and plugins.
+3. Require exact stable absolute storeRoot, lockRoot and installation, matching name, nonblank version, workflow kind, null plugin and matching lockEntryDigest. Require packageDigest equal to the explicit lowercase v1 lock pin and inspected tree digest. Match unique receipt workflows by id and relativePath against the definitions, with empty relativePath for root. Reject orphan, swapped or stale evidence. Check every selected scope again before emitting anything, including roots, guard, journal absence, lock selection, receipts, directory membership and file identities and bytes.
+4. Decode dependencies as names or packageId records with kind, registry, branch and plugin pins. Reject self, duplicate or invalid IDs. Compare sorted IDs with locked dependencies. Resolve each in the same scope with matching required kind and registry and verified pins. Preserve branch mismatch as advisory for an installed dependency. Refuse cycles, missing requirements and unsupported pins. Standalone validation records requirements without installing or claiming resolution.
+
+Keep typed states Invalid, ValidLocal, Installed, Blocked and Ready with reasons. Installed requires the complete stable join above. Ready additionally requires a nonempty definition set, satisfied dependency closure and no required loop issues. Decode loop from the same authored bytes. Absent or optional loops impose no gate. Required loops need required runtime-owned evidence, nonempty gates, a required implementation plan with pathPattern, mutation allowedWriteRoots, scratchRoot, commit and push, and process nestedRiela or nestedNoko, nestedCodex and allowedBackends. Require nonempty strings and lists. Preserve ordered `LOOP_READINESS` paths and advisory `LOOP_NOTIFICATION_PORTABILITY` for command channels. Never invoke them. Loop advice does not change historical row rendering or imply execution authority.
+
+## Proof and acceptance plan
+
+* Prove in Lean that the production comparison accepts a candidate exactly when captured and rechecked root identities, generation, lock selection, typed identity, pins, receipt fingerprint and workflow pairs agree and all required predicates hold. Prove readiness implies this join and complete dependencies. Prove by induction that any refusal or interruption before commit preserves the previous accepted value. Use explicit fields and equality, including ordered lists. Prove that filtering keeps a lock row exactly when a kept discovery record has its name. Run theorem and executable boundary examples through pinned Raven Lean without warnings, placeholders or added axioms. This proves decisions only. Native tests cover parsing, hashing, locking and publication.
+* Model absent, empty, occupied, staged, captured, changed, refused and committed states in Quint. Track operation, authority, both scopes, typed evidence, previous result, writes, reason and ordered rows. Model capture, recheck, cancel, commit and restore. Assert reads never write, stale inputs never commit and refusal preserves the last accepted snapshot without serving it as fresh. Start with op `init`. Parenthesize boolean action expressions. Avoid reserved `next` and `item`. Run pinned check, seeded Rust simulation and deterministic witnesses for every success and refusal class. Replay ITF from a separate importer through public production decisions. Supply inputs only and compare every observable initially and after each step. Require targeted mismatches for tag matching that needs all values, accepted refresh, skipped receipt, wrong root, changed digest, missing dependency, bypassed gate, early limit, overwrite and lost prior result. Reject unrelated mutant failures. Retain seed and minimized reproducer for actual regressions.
+* Add `tests/local_package_contracts/`. Use independent consumers and fixture encoders. Run deps.py on the command, adapter, core and replay. Require actual import edges and forbid host, provider, storage and transport imports in core. Compile a public consumer and require named private-symbol failures. Check for fixture answers in production. Vary names, IDs, payloads, roots and versions. Exercise allocation failure, cancellation, release and repeated reads under tracking.
+* Drive fresh processes of the real `odin/cmd/noko` in both `-o:none` debug and `-o:speed`. Keep `-vet`, existing package flags, `ODIN_TEST_THREADS=1` and `ODIN_TEST_FAIL_ON_BAD_MEMORY=true`. Assert exact exit, stdout, stderr and test counts. Cover help and unrelated dispatch, every option and bad arity, Unicode, `../pkg`, `../sub/../pkg`, `../missing/../pkg`, suffix links and `flows/../flows`. Init then validate in another process. Interrupt before publication, race a sentinel and retry safely. Check existing manifest bytes and repository identity.
+* Independently construct real project and user stores with multiple verified rows, scoped keys, equal names across scopes, distinct dependencies and reversed creation order. Assert JSON and text, empty scopes, exact status misses, zero and cross-scope limits. Cover ANY matching within repeated `--tag` and `--backend` values and the AND between them, case differences, `--registry` by ID and URL, unknown registry, config fallback, candidate root order, first record deduplication, absent roots, a packages-only root, malformed config and index and refused `--refresh`. Corrupt one fact at a time including canonical bytes, aliases, unsupported versions, duplicate identities, lock precedence, absent receipt, journal, tree mutation and root replacement. Restore original evidence and require the original result in another process. Compare complete fixture inventories, identities and bytes around successful and failed reads. Run on read-only fixtures too. No implicit locks, registry files, caches or database side effects.
+
+## Integration and open evidence
+
+Add exactly `verify:local-package-contracts` once to `tasks.test` in mise.toml. Follow the Raven builds run shell convention with existing Raven, package, Hako SQLite and Noko prerequisites. Preserve Sonnet 5.6 and SQLite through Hako. No Turso. Use pinned tools only. Resolve the build root with `python3 -B scripts/odin_paths.py` before redirecting HOME. Use the private Raven run under that root. Separate binaries, traces and scratch. Isolate HOME, XDG, TMPDIR, TMP, TEMP, cwd and any databases inside it. Use synthetic files only. No real accounts, credentials, external services, network, UI, package code, install, publish or update. Clean only owned paths. No symlink roots or broad globs.
+
+The pinned source fixes the digest framing and the discovery matcher as specified above. Keep archive validation, legacy payloads, plugin or combined packages, unsupported workflow captures, registry refresh, packages-only registry roots and sync evidence explicitly open. Return a specific unsupported error for requested unavailable behavior. Never replace a required positive case with a refusal test or a self-generated round trip. Missing prerequisites or required evidence block acceptance.
+
+Verification owns `git diff --check HEAD` and `mise run --jobs 1 verify:local-package-contracts` once. Record final exit status and complete log path for each. The coordinator runs `mise run test` on integrated sources. No checks run at design time.
