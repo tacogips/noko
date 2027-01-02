@@ -254,7 +254,11 @@ probe_copy :: proc(dir: posix.FD, full, leaf: string, has_wal: bool, probe: ^Pro
 		root = cstring(&root_path[0]),
 		database = cstring(&db_path[0]),
 		journal = cstring(&journal[0]),
-		names = {cstring(&main[0]), cstring(&wal[0]), cstring(&shm[0])},
+		names = {
+			.Main = cstring(&main[0]),
+			.Wal = cstring(&wal[0]),
+			.Shm = cstring(&shm[0]),
+		},
 	}
 	if posix.mkdirat(dir, stage.name, permissions(0o700)) != .OK {
 		return .Io

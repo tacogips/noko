@@ -382,7 +382,11 @@ inspection_closes :: proc(root: string) {
 when cache.CACHE_FAULTS {
 	Probe_Test_Leaf :: enum { Main, Wal, Shm, Journal, Extra }
 	PROBE_TEST_NAMES := [Probe_Test_Leaf]string {
-		"c.cache.sqlite", "c.cache.sqlite-wal", "c.cache.sqlite-shm", "c.cache.sqlite-journal", "extra",
+		.Main = "c.cache.sqlite",
+		.Wal = "c.cache.sqlite-wal",
+		.Shm = "c.cache.sqlite-shm",
+		.Journal = "c.cache.sqlite-journal",
+		.Extra = "extra",
 	}
 
 	Probe_Tamper :: enum { Plant, Plant_Wal_And_Sides, Replace_File, Replace_Stage, Late_Sidecar }
