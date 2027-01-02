@@ -6,7 +6,6 @@ import "core:mem"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
-import lc "../../localconfig"
 import lw "../../localweb"
 import pv "../../providers"
 import ps "../../providers/store"
@@ -101,71 +100,69 @@ reply_live :: proc(ctx: rawptr) -> bool {
 }
 
 @(private = "file")
-stored_revision :: proc(t: ^testing.T, root: string) -> u64 {
+stored_revision :: proc(t: ^testing.T, root: string) -> (u64, bool) {
 	loc, reason := provider_resolve(root, "default", PROVIDER_DEFAULT_ACTOR)
-	testing.expect_value(t, reason, pv.Reason.None)
-	snap := new(pv.Snapshot)
+	if !testing.expect_value(t, reason, pv.Reason.None) { return 0, false }
+	snap, err := new(pv.Snapshot)
+	if !testing.expect(t, err == nil, "cannot allocate provider snapshot") { return 0, false }
 	defer free(snap)
-	testing.expect_value(t, ps.load(&loc, PROVIDER_DEFAULT_ACTOR, snap), pv.Reason.None)
-	return snap.revision
+	if !testing.expect_value(t, ps.load(&loc, PROVIDER_DEFAULT_ACTOR, snap), pv.Reason.None) { return 0, false }
+	return snap.revision, true
 }
 
 // One add on a fresh adopted root. The caller deletes the body.
 @(private = "file")
-add_provider :: proc(t: ^testing.T, left: int) -> (body: string, persisted: bool) {
-	buf: [posix.PATH_MAX + 1]u8
-	parent := posix.realpath(".raven", raw_data(buf[:]))
-	if parent == nil { testing.fail_now(t, "cannot resolve .raven") }
-	n := len(string(parent))
-	n += copy(buf[n:], "/web-provider-XXXXXX")
-	buf[n] = 0
-	if posix.mkdtemp(raw_data(buf[:])) == nil { testing.fail_now(t, "cannot create fixture") }
-	root := string(buf[:n])
-	loc, reason := lc.resolve(root, "default")
-	testing.expect_value(t, reason, lc.Reason.None)
-	_, reason = lc.init(&loc)
-	testing.expect_value(t, reason, lc.Reason.None)
-	txn: lc.Owner_Txn
-	testing.expect_value(t, lc.owner_begin(root, &txn), lc.Owner_Outcome.Admit)
-	testing.expect_value(t, lc.owner_commit(&txn), lc.Owner_Outcome.Admit)
-	lc.owner_end(&txn)
+add_provider :: proc(t: ^testing.T, left: int) -> (body: string, persisted, ok: bool) {
+	buf: [posix.PATH_MAX]u8
+	identity: Web_Identity
+	root, created := web_fixture_create(t, buf[:], "/web-provider-XXXXXX", &identity)
+	if !created { return "", false, false }
+	defer web_fixture_remove(t, cstring(&buf[0]), identity, populated = true)
+	if !web_fixture_adopt(t, root) { return "", false, false }
 
-	owner := new(Web_Owner)
-	p := new(Web_Providers)
-	d := new(webdispatch.Dispatcher)
-	defer {
-		free(owner)
-		free(p)
-		free(d)
-	}
-	testing.expect(t, web_owner_open(owner, root, "default", context.allocator))
+	owner, owner_err := new(Web_Owner)
+	if !testing.expect(t, owner_err == nil, "cannot allocate web owner") { return "", false, false }
+	defer free(owner)
+	if !testing.expect(t, web_owner_open(owner, root, "default", context.allocator)) { return "", false, false }
+	p, providers_err := new(Web_Providers)
+	if !testing.expect(t, providers_err == nil, "cannot allocate web providers") { return "", false, false }
+	defer free(p)
 	p.owner = owner
 	// The list grant supplies the query root that a schema requires.
-	testing.expect(t, web_providers_grants(p, {launch("list"), launch("add", "--expected-revision", "0")}))
+	if !testing.expect(t, web_providers_grants(p, {launch("list"), launch("add", "--expected-revision", "0")})) { return "", false, false }
 	domain, built := web_providers_domain(p)
-	testing.expect(t, built)
+	if !testing.expect(t, built) { return "", false, false }
 	provider_resolver = domain.mutations[0].root.resolve
 	domain.mutations[0].root.resolve = failing_reply
-	testing.expect_value(t, webdispatch.register(d, domain), webdispatch.Register_Error.None)
-	testing.expect_value(t, webdispatch.mount(d), gql.Config_Error.None)
+	d, dispatcher_err := new(webdispatch.Dispatcher)
+	if !testing.expect(t, dispatcher_err == nil, "cannot allocate web dispatcher") { return "", false, false }
+	defer free(d)
+	if !testing.expect_value(t, webdispatch.register(d, domain), webdispatch.Register_Error.None) { return "", false, false }
+	if !testing.expect_value(t, webdispatch.mount(d), gql.Config_Error.None) { return "", false, false }
 
 	attempt: lw.Graphql_Attempt
 	_ = lw.graphql_head(&attempt, true, 0, 8)
 	_ = lw.graphql_dispatch(&attempt, true, true)
 	request := `{"query":"mutation { saveProviderInstance(input: {instanceId: \"team\", driver: \"codex\"}) { provider { instanceId } } }"}`
 	reply_fault = {left = left}
-	testing.expect(t, web_owner_begin_request(owner, 4100, context.allocator))
+	if !testing.expect(t, web_owner_begin_request(owner, 4100, context.allocator)) { return "", false, false }
 	response, answered := webdispatch.execute(d, {attempt = &attempt, scope = .Read, live = reply_live}, transmute([]u8)string(request), context.allocator)
 	web_owner_end_request(owner)
-	testing.expect(t, answered)
-	return string(response.body), stored_revision(t, root) != 0
+	transferred := false
+	defer if !transferred { gql.destroy_response(&response, context.allocator) }
+	if !testing.expect(t, answered) { return "", false, false }
+	revision, read := stored_revision(t, root)
+	if !read { return "", false, false }
+	transferred = true
+	return string(response.body), revision != 0, true
 }
 
 @(test)
 web_providers_lost_reply_after_commit_is_indeterminate :: proc(t: ^testing.T) {
 	lost_after_commit, completed := 0, false
 	for left := 0; left < 256 && !completed; left += 1 {
-		body, persisted := add_provider(t, left)
+		body, persisted, ok := add_provider(t, left)
+		if !ok { return }
 		defer delete(body)
 		if reply_fault.refused == 0 {
 			completed = true
