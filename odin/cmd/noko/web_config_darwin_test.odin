@@ -3,6 +3,7 @@
 package main
 
 import "core:mem"
+import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
@@ -89,39 +90,82 @@ web_config_and_providers_mount_together :: proc(t: ^testing.T) {
 	testing.expect_value(t, webdispatch.mount(d), gql.Config_Error.None)
 }
 
-// A private synthetic directory. Returns a slice of buf.
+// Join a bounded path with an explicit C terminator. The string borrows buf.
 @(private = "file")
-scratch :: proc(t: ^testing.T, buf: ^[posix.PATH_MAX + 1]u8) -> string {
-	parent := posix.realpath(".raven", raw_data(buf[:]))
-	if parent == nil { testing.fail_now(t, "cannot resolve .raven") }
-	n := len(string(parent))
-	n += copy(buf[n:], "/web-public-XXXXXX")
+web_fixture_path :: proc(t: ^testing.T, buf: []u8, base, suffix: string) -> (string, bool) {
+	limit := min(len(buf), min(posix.PATH_MAX, lc.MAX_PATH_BYTES + 1))
+	if !testing.expect(t, len(suffix) < limit && len(base) <= limit - len(suffix) - 1,
+		"web fixture path is too long") { return "", false }
+	n := copy(buf, base)
+	tail := copy(buf[n:], suffix)
+	if !testing.expect(t, n == len(base) && tail == len(suffix), "incomplete web fixture path") { return "", false }
+	n += tail
 	buf[n] = 0
-	if posix.mkdtemp(raw_data(buf[:])) == nil { testing.fail_now(t, "cannot create directory") }
-	return string(buf[:n])
+	return string(buf[:n]), true
 }
 
-// An initialized configuration root whose default profile is adopted.
-@(private = "file")
-adopted :: proc(t: ^testing.T, buf: ^[posix.PATH_MAX + 1]u8) -> string {
-	root := scratch(t, buf)
+// Create one private child. On success the caller owns cleanup and the root
+// borrows its buffer until cleanup finishes.
+@(private)
+web_fixture_create :: proc(t: ^testing.T, buf: []u8, suffix: string, identity: ^Web_Identity) -> (string, bool) {
+	parent := posix.getenv("TMPDIR")
+	if parent == nil || len(parent) == 0 { parent = "/tmp" }
+	if !testing.expect(t, string(parent)[0] == '/', "web fixture TMPDIR must be absolute") { return "", false }
+	resolved: [posix.PATH_MAX]u8
+	base_c := posix.realpath(parent, raw_data(resolved[:]))
+	if !testing.expect(t, base_c != nil, "cannot resolve web fixture parent") { return "", false }
+	base := string(base_c)
+	info: posix.stat_t
+	if !testing.expect(t, len(base) > 1 && posix.stat(base_c, &info) == .OK && posix.S_ISDIR(info.st_mode),
+		"web fixture parent must be a directory below /") { return "", false }
+	root, joined := web_fixture_path(t, buf, base, suffix)
+	if !joined { return "", false }
+	path := cstring(raw_data(buf))
+	if !testing.expect(t, posix.mkdtemp(raw_data(buf)) != nil, "cannot create web fixture directory") { return "", false }
+	transferred := false
+	defer if !transferred {
+		testing.expect(t, posix.rmdir(path) == .OK, "cannot roll back web fixture directory")
+	}
+	if !testing.expect(t, posix.lstat(path, &info) == .OK && posix.S_ISDIR(info.st_mode) &&
+		info.st_uid == posix.geteuid() && transmute(u16)info.st_mode & 0o7777 == 0o700,
+		"web fixture must be an owned 0700 directory") { return "", false }
+	identity^ = {u64(u32(info.st_dev)), u64(info.st_ino)}
+	transferred = true
+	return root, true
+}
+
+@(private)
+web_fixture_remove :: proc(t: ^testing.T, path: cstring, identity: Web_Identity, populated: bool) {
+	info: posix.stat_t
+	if !testing.expect(t, posix.lstat(path, &info) == .OK && posix.S_ISDIR(info.st_mode) &&
+		u64(u32(info.st_dev)) == identity.device && u64(info.st_ino) == identity.inode,
+		"web fixture directory identity changed") { return }
+	if populated {
+		testing.expect(t, os.remove_all(string(path)) == nil, "cannot remove web fixture tree")
+	} else {
+		testing.expect(t, posix.rmdir(path) == .OK, "cannot remove empty web fixture directory")
+	}
+}
+
+// Initialize and adopt the default profile while the caller owns the root.
+@(private)
+web_fixture_adopt :: proc(t: ^testing.T, root: string) -> bool {
 	loc, reason := lc.resolve(root, "default")
-	testing.expect_value(t, reason, lc.Reason.None)
+	if !testing.expect_value(t, reason, lc.Reason.None) { return false }
 	_, reason = lc.init(&loc)
-	testing.expect_value(t, reason, lc.Reason.None)
+	if !testing.expect_value(t, reason, lc.Reason.None) { return false }
 	txn: lc.Owner_Txn
-	testing.expect_value(t, lc.owner_begin(root, &txn), lc.Owner_Outcome.Admit)
-	testing.expect_value(t, lc.owner_commit(&txn), lc.Owner_Outcome.Admit)
-	lc.owner_end(&txn)
-	return root
+	if !testing.expect_value(t, lc.owner_begin(root, &txn), lc.Owner_Outcome.Admit) { return false }
+	defer lc.owner_end(&txn)
+	return testing.expect_value(t, lc.owner_commit(&txn), lc.Owner_Outcome.Admit)
 }
 
 @(private = "file")
-revision :: proc(t: ^testing.T, root: string) -> i64 {
+revision :: proc(t: ^testing.T, root: string) -> (i64, bool) {
 	txn: lc.Owner_Txn
-	if lc.owner_begin(root, &txn) != .Admit { testing.fail_now(t, "cannot read the revision") }
+	if !testing.expect(t, lc.owner_begin(root, &txn) == .Admit, "cannot read the revision") { return 0, false }
 	defer lc.owner_end(&txn)
-	return txn.state.revision
+	return txn.state.revision, true
 }
 
 @(private = "file")
@@ -172,27 +216,40 @@ settle_alloc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: in
 
 // One request on the production answer path. The caller deletes the body.
 @(private = "file")
-answer :: proc(w: ^Web_Public, config: ^webhost.Graphql_Config, fault: ^Settle_Fault, document: string) -> (string, bool) {
+answer :: proc(t: ^testing.T, w: ^Web_Public, config: ^webhost.Graphql_Config, fault: ^Settle_Fault, document: string) -> (body: string, answered, prepared: bool) {
 	attempt: lw.Graphql_Attempt
 	_ = lw.graphql_head(&attempt, true, 0, 8)
 	_ = lw.graphql_dispatch(&attempt, true, true)
-	escaped, _ := strings.replace_all(document, `"`, `\"`, context.temp_allocator)
-	text := strings.concatenate({`{"query":"`, escaped, `"}`}, context.temp_allocator)
+	escaped := document
+	needs_escape := strings.contains(document, `"`)
+	if needs_escape {
+		replaced: bool
+		escaped, replaced = strings.replace_all(document, `"`, `\"`, context.allocator)
+		if !testing.expect(t, replaced, "cannot escape web fixture request") { return "", false, false }
+	}
+	defer if needs_escape { delete(escaped) }
+	text, err := strings.concatenate({`{"query":"`, escaped, `"}`}, context.allocator)
+	if !testing.expect(t, err == nil, "cannot encode web fixture request") { return "", false, false }
+	defer delete(text)
 	request := webhost.Graphql_Request {
 		body = transmute([]u8)text, port = 4100, profile = config.profile, attempt = &attempt, ctx = w,
 		services = &config.services, grants = config.grants, live = settle_live, live_ctx = fault,
 	}
-	body, ok := web_public_answer(&request, {settle_alloc, fault})
-	return string(body), ok
+	reply, ok := web_public_answer(&request, {settle_alloc, fault})
+	return string(reply), ok, true
 }
 
-// An appearance write at the current revision, in temporary memory.
+// An appearance write at the current revision. The caller deletes the result.
 @(private = "file")
-appearance_write :: proc(t: ^testing.T, root: string) -> string {
+appearance_write :: proc(t: ^testing.T, root: string) -> (string, bool) {
+	current, read := revision(t, root)
+	if !read { return "", false }
 	digits: [32]u8
-	number := strconv.write_int(digits[:], revision(t, root), 10)
-	return strings.concatenate({`mutation { updateAppearanceConfiguration(input: {expectedRevision: `, number,
-		`, expectedProfile: "default", colorScheme: "dark"}) { revision } }`}, context.temp_allocator)
+	number := strconv.write_int(digits[:], current, 10)
+	document, err := strings.concatenate({`mutation { updateAppearanceConfiguration(input: {expectedRevision: `, number,
+		`, expectedProfile: "default", colorScheme: "dark"}) { revision } }`}, context.allocator)
+	if !testing.expect(t, err == nil, "cannot encode appearance write") { return "", false }
+	return document, true
 }
 
 @(test)
@@ -210,31 +267,48 @@ web_config_settlement_without_a_replacement_leaves_no_reply :: proc(t: ^testing.
 		append(&cases, Case{fault = .Before_Rename, code = "CONFIGURATION_IO_FAILURE"})
 		append(&cases, Case{fault = .After_Rename, code = `"reason":"Indeterminate"`, moved = 1})
 	}
-	buf: [posix.PATH_MAX + 1]u8
-	root := adopted(t, &buf)
+	buf: [posix.PATH_MAX]u8
+	identity: Web_Identity
+	root, created := web_fixture_create(t, buf[:], "/web-public-XXXXXX", &identity)
+	if !created { return }
+	defer web_fixture_remove(t, cstring(&buf[0]), identity, populated = true)
+	if !web_fixture_adopt(t, root) { return }
 	config := public_config(root, launch("updateAppearanceConfiguration"))
 	w, opened := web_public_open_with(&config, {}, context.allocator)
-	if !opened { testing.fail_now(t, "cannot open the public context") }
+	if !testing.expect(t, opened, "cannot open the public context") { return }
 	defer web_public_close(w, context.allocator)
 
 	// Count the liveness calls of a successful write.
 	control := Settle_Fault{backing = context.allocator}
-	body, ok := answer(w, &config, &control, appearance_write(t, root))
-	testing.expectf(t, ok && strings.has_prefix(body, `{"data":{`), "control %s", body)
-	delete(body)
+	{
+		document, wrote := appearance_write(t, root)
+		if !wrote { return }
+		defer delete(document)
+		body, ok, prepared := answer(t, w, &config, &control, document)
+		if !prepared { return }
+		defer delete(body)
+		if !testing.expectf(t, ok && strings.has_prefix(body, `{"data":{`), "control %s", body) { return }
+	}
 
 	for c in cases {
 		for no_memory in ([]bool{false, true}) {
-			before := revision(t, root)
+			before, read := revision(t, root)
+			if !read { return }
 			fault := Settle_Fault{backing = context.allocator, at = control.calls, dead = c.dead, fault = c.fault, no_memory = no_memory}
-			reply, answered := answer(w, &config, &fault, appearance_write(t, root))
+			document, wrote := appearance_write(t, root)
+			if !wrote { return }
+			defer delete(document)
+			reply, answered, prepared := answer(t, w, &config, &fault, document)
+			if !prepared { return }
+			defer delete(reply)
 			if no_memory {
 				testing.expectf(t, !answered && reply == "" && fault.refused > 0, "%s escaped as %v %s", c.code, answered, reply)
 			} else {
 				testing.expectf(t, answered && strings.contains(reply, c.code), "wanted %s got %s", c.code, reply)
 			}
-			delete(reply)
-			testing.expect_value(t, revision(t, root), before + c.moved)
+			after, read_after := revision(t, root)
+			if !read_after { return }
+			testing.expect_value(t, after, before + c.moved)
 		}
 	}
 }
@@ -260,18 +334,26 @@ web_config_owner_outcomes_keep_their_wire_codes :: proc(t: ^testing.T) {
 		{.Invalid, "INVALID_CONFIGURATION"},
 		{.Io, "CONFIGURATION_IO_FAILURE"},
 	}
-	buf: [posix.PATH_MAX + 1]u8
-	root := adopted(t, &buf)
+	buf: [posix.PATH_MAX]u8
+	identity: Web_Identity
+	root, created := web_fixture_create(t, buf[:], "/web-public-XXXXXX", &identity)
+	if !created { return }
+	defer web_fixture_remove(t, cstring(&buf[0]), identity, populated = true)
+	if !web_fixture_adopt(t, root) { return }
 	config := public_config(root, launch("configuration"), launch("updateAppearanceConfiguration"))
 	w, opened := web_public_open_with(&config, {}, context.allocator)
-	if !opened { testing.fail_now(t, "cannot open the public context") }
+	if !testing.expect(t, opened, "cannot open the public context") { return }
 	defer web_public_close(w, context.allocator)
 	w.owner.begin = refusing_begin
 	for c in cases {
 		held_outcome = c.held
-		for document in ([]string{`{ configuration { revision } }`, appearance_write(t, root)}) {
+		write, wrote := appearance_write(t, root)
+		if !wrote { return }
+		defer delete(write)
+		for document in ([]string{`{ configuration { revision } }`, write}) {
 			fault := Settle_Fault{backing = context.allocator}
-			reply, answered := answer(w, &config, &fault, document)
+			reply, answered, prepared := answer(t, w, &config, &fault, document)
+			if !prepared { return }
 			testing.expectf(t, answered && strings.contains(reply, c.code), "%v gave %s", c.held, reply)
 			delete(reply)
 		}
@@ -331,13 +413,27 @@ opens_apart :: proc(root, catalog_root, catalog_config, store: string) -> bool {
 
 @(test)
 web_config_owner_root_stays_apart_from_every_service_root :: proc(t: ^testing.T) {
-	root_buf, other_buf, alias_buf: [posix.PATH_MAX + 1]u8
-	root := adopted(t, &root_buf)
-	other := scratch(t, &other_buf)
-	alias_dir := scratch(t, &alias_buf)
-	alias := strings.concatenate({alias_dir, "/alias"}, context.temp_allocator)
-	inside := strings.concatenate({root, "/inside"}, context.temp_allocator)
-	testing.expect(t, posix.symlink(strings.clone_to_cstring(root, context.temp_allocator), strings.clone_to_cstring(alias, context.temp_allocator)) == .OK)
+	root_buf, other_buf, alias_buf: [posix.PATH_MAX]u8
+	root_id, other_id, alias_id: Web_Identity
+	root, root_created := web_fixture_create(t, root_buf[:], "/web-public-XXXXXX", &root_id)
+	if !root_created { return }
+	root_c := cstring(&root_buf[0])
+	defer web_fixture_remove(t, root_c, root_id, populated = true)
+	if !web_fixture_adopt(t, root) { return }
+	other, other_created := web_fixture_create(t, other_buf[:], "/web-public-XXXXXX", &other_id)
+	if !other_created { return }
+	defer web_fixture_remove(t, cstring(&other_buf[0]), other_id, populated = false)
+	alias_dir, alias_created := web_fixture_create(t, alias_buf[:], "/web-public-XXXXXX", &alias_id)
+	if !alias_created { return }
+	defer web_fixture_remove(t, cstring(&alias_buf[0]), alias_id, populated = false)
+	link_buf, inside_buf: [posix.PATH_MAX]u8
+	alias, alias_joined := web_fixture_path(t, link_buf[:], alias_dir, "/alias")
+	if !alias_joined { return }
+	inside, inside_joined := web_fixture_path(t, inside_buf[:], root, "/inside")
+	if !inside_joined { return }
+	link := cstring(&link_buf[0])
+	if !testing.expect(t, posix.symlink(root_c, link) == .OK, "cannot create web fixture alias") { return }
+	defer testing.expect(t, posix.unlink(link) == .OK, "cannot unlink web fixture alias")
 	parent := root[:strings.last_index_byte(root, '/')]
 
 	for service in webhost.Graphql_Service {
