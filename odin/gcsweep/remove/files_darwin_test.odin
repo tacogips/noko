@@ -705,6 +705,7 @@ when FAULTS {
 		storm: [17]int
 		bearable: [33]int
 		bearable[16] = 1
+		defer script = {}
 		defer transfer_hook = nil
 		for kind in Transfer {
 			for refused in ([2]bool{true, false}) {
