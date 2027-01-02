@@ -27,7 +27,8 @@ FOREIGN_IMPORT = re.compile(
 LIBRARY_HEAD = re.compile(r"\bgit\s+-C\s+['\x22]?vendor/[^\s'\x22]+['\x22]?\s+rev-parse\s+HEAD\b")
 REVISION_LITERAL = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{40}(?![0-9a-fA-F])")
 
-# Exact fixture bytes from d5d9b11e9ece5194c26104c3a6a0b1c85aba59b7.
+# Exact fixture bytes from d5d9b11e9ece5194c26104c3a6a0b1c85aba59b7
+# with the reviewed frozen PDF oracle insertion recorded below.
 # Each pin binds the one-based (line, column) of every match and the SHA-256
 # of the whole file. The surrounding code is part of the pin because it
 # confines use of the retired path to an offline witness or a refusal case.
@@ -70,9 +71,10 @@ HISTORICAL_WITNESSES = {
         ((187, 20),),
         "9145edcd741a0880e123cc7c8ee523b5f4ad0ee0b2b2bda6371185631c9ca95d",
     ),
+    # The 275-line frozen PDF oracle insertion follows baseline line 491.
     "tests/native_completion/social/test_social.py": (
-        ((830, 32), (841, 39)),
-        "16b6b5c2e350be45c8591e095806efe147cc0c788feb7b10ba2909c46ef496dd",
+        ((1105, 32), (1116, 39)),
+        "e1c205c14d6d7118022011044747c8c590ebf2a1578fcf4bc31a1315e2611389",
     ),
     "tests/native_completion/test_launch.py": (
         ((1115, 32), (1127, 39)),

@@ -489,6 +489,281 @@ PEERS = (
 )
 
 
+class FrozenListingControls(unittest.TestCase):
+    LIST = ("connector", "list")
+    SHARED = (
+        ("--help",),
+        ("connector", "wrike", "--help", "--operations"),
+        ("connector", "resend", "--help", "--operations"),
+        ("connector", "google-document-ocr", "--help", "--operations"),
+    )
+    SPANS = ((982, 1046), (1179, 1243))
+    OLD_DIGEST = "6e78e5820a24f878ef1d9c9f1d97c836f5faf13ae03366fd87fcb33e25b55ace"
+    NEW_DIGEST = "a0fe9650ed3313a08817309bcd15e07108bfb209adc34db192efa361b48671f8"
+    OLD_VENDOR = "06a826fcb491092f7c7994f50ca960277d7234d1"
+    NEW_VENDOR = "23e50903416eb4a8b8ac2c85f95e26b5d1266c2e"
+    NEW_PINS = (
+        b"f80ca7ba4f298ff788ec3f3a15366290589e6a40b46cabdd46a054a0a9863afb",
+        b"56d5019253de8ec117d6297ae47a694e76fd0bd7a7f170ffc09d0eef9ff49979",
+    )
+
+    def setUp(self):
+        with patch.object(sys, "path", sys.path.copy()):
+            self.adapter = load("social_frozen", HERE / "frozen.py")
+        self.social_file = HERE / "105cbf63.json"
+        self.shared_file = HERE.parent / "services/8d5ef35f.json"
+        self.social_bytes = self.social_file.read_bytes()
+        self.shared_bytes = self.shared_file.read_bytes()
+        social = json.loads(self.social_bytes)
+        shared = json.loads(self.shared_bytes)
+        self.old, = (row["stdout"].encode() for row in social["responses"]
+                     if tuple(row["argv"]) == self.LIST)
+        self.shared = {tuple(row["argv"]): row["stdout"].encode() for row in shared["responses"]
+                       if tuple(row["argv"]) in self.SHARED}
+        self.new = self.with_pins(self.old, self.NEW_PINS)
+
+    def with_pins(self, listing, pins):
+        result = bytearray(listing)
+        for (start, end), pin in zip(self.SPANS, pins, strict=True):
+            result[start:end] = pin
+        return bytes(result)
+
+    def test_historical_reader_and_current_expectation_are_exact_and_pop_once(self):
+        self.assertEqual(hashlib.sha256(self.old).hexdigest(), self.OLD_DIGEST)
+        self.assertEqual(hashlib.sha256(self.new).hexdigest(), self.NEW_DIGEST)
+        self.assertEqual(self.adapter.current_listing(self.old), self.new)
+        old_pins = [self.old[start:end] for start, end in self.SPANS]
+        self.assertEqual(self.with_pins(self.new, old_pins), self.old)
+        for adapt in (False, True):
+            frozen = self.adapter.Frozen()
+            reader = self.adapter.Current(frozen) if adapt else frozen
+            expected = {**self.shared, self.LIST: self.new if adapt else self.old}
+            self.assertEqual(frozen.pending.keys(), expected.keys())
+            for argv, data in expected.items():
+                self.assertEqual(reader.call(*argv), data)
+                with self.assertRaises(KeyError):
+                    reader.call(*argv)
+            self.assertEqual(frozen.pending, {})
+        self.assertEqual(self.social_file.read_bytes(), self.social_bytes)
+        self.assertEqual(self.shared_file.read_bytes(), self.shared_bytes)
+
+    def test_independent_oracle_reproduces_both_listings_and_exact_lock(self):
+        with patch.object(sys, "path", sys.path.copy()):
+            oracle = load("social_pdf_pin_oracle", ROOT / "tests/connectorhost/cli_oracle.py")
+        lock = (ROOT / "odin/connectors/host/pins.lock").read_bytes()
+        lines = lock.splitlines(keepends=True)
+        self.assertEqual(len(lines), 16)
+        header = b"".join(lines[:5])
+        comments = (b"# An old line keeps a stored slot readable. It cannot authorize execution.\n"
+                    b"# When updating a pin line, retain the previous pin as an old line.\n")
+        self.assertEqual(b"".join(lines[5:7]), comments)
+        previous = oracle.expected_lock(self.OLD_VENDOR)
+        current = oracle.expected_lock(self.NEW_VENDOR)
+        self.assertEqual(len(previous), 9)
+        self.assertEqual(len(current), 9)
+        legacy = previous[:7]
+        self.assertEqual(previous[7:], current[7:])
+        self.assertEqual(legacy[1:5], current[1:5])
+
+        def rows(entries):
+            return ("\n".join(entries) + "\n").encode("ascii")
+
+        old_lock = header + rows(legacy)
+        prefix = header + rows(current[:7])
+        private = header + rows(current)
+        self.assertEqual(hashlib.sha256(old_lock).hexdigest(),
+                         "2d0914d6ee29e8b560b8fe93b207e8648004f709227458462718c0627672d434")
+        self.assertEqual(hashlib.sha256(prefix).hexdigest(),
+                         "6bfcd721c3cdab7fb71a1c7a056326daf600971e5743a00864e1668b9fa83055")
+        self.assertEqual(hashlib.sha256(private).hexdigest(),
+                         "c1f67f29b62465d8e4cab613c75112bc680ebefd608d882705fd523bf579c25e")
+        self.assertEqual(lock, header + comments + rows(current))
+        self.assertEqual(hashlib.sha256(lock).hexdigest(),
+                         "05c152a860fc8b823637225aa1d09277aa6a414cfa5fbd01bd444b6eec45dbd6")
+        retired_lines = current[7:]
+        self.assertEqual(lines[14:], [(line + "\n").encode() for line in retired_lines])
+        self.assertEqual(retired_lines, [
+            f"old {line.removeprefix('pin ')}" for line in legacy[1:] if line.startswith("pin noko.pdf.info ")
+        ])
+
+        profiles = ((self.OLD_VENDOR, self.old, legacy[1:]), (self.NEW_VENDOR, self.new, current[1:7]))
+        for vendor, expected, pin_lines in profiles:
+            with self.subTest(vendor=vendor):
+                listing = json.loads(self.old)
+                for row, line in zip(listing["operations"], pin_lines, strict=True):
+                    tag, op, release, pin = line.split()
+                    self.assertEqual((tag, op, int(release)), ("pin", row["id"], row["release"]))
+                    row["pin"] = pin
+                rendered = json.dumps(listing, separators=(",", ":")).encode() + b"\n"
+                self.assertEqual(rendered, expected)
+                if vendor == self.NEW_VENDOR:
+                    self.assertEqual(rendered, self.adapter.current_listing(self.old))
+                    self.assertEqual(oracle.lock_lines(), (
+                        {(row["id"], row["release"]): row["pin"] for row in listing["operations"]},
+                        vendor,
+                    ))
+
+    def listing_mutations(self, data):
+        listing = json.loads(data)
+        rows = listing["operations"]
+
+        def encode(value):
+            return json.dumps(value, separators=(",", ":")).encode() + b"\n"
+
+        for index, (start, end) in enumerate(self.SPANS):
+            yield f"old pin {index + 1}", data[:start] + self.old[start:end] + data[end:]
+            yield f"arbitrary hex {index + 1}", data[:start] + b"a" * 64 + data[end:]
+        yield "swapped PDF pins", self.with_pins(data, [data[a:b] for a, b in reversed(self.SPANS)])
+        yield "document pin", data.replace(rows[0]["pin"].encode(), b"a" * 64, 1)
+        yield "wrong release", data.replace(b'"release":2', b'"release":3', 1)
+        yield "duplicate row at equal count", encode(dict(listing, operations=[rows[0], *rows[:-1]]))
+        yield "missing row", encode(dict(listing, operations=rows[:-1]))
+        yield "extra row", encode(dict(listing, operations=[*rows, rows[-1]]))
+        yield "row order", encode(dict(listing, operations=list(reversed(rows))))
+        yield "duplicate key", data.replace(b'"release":1', b'"release":1,"release":1', 1)
+        yield "duplicate root key", data.replace(b'"operations":', b'"operations":[],"operations":', 1)
+        yield "duplicate row key at equal size", data.replace(b'"schema":1', b'"effect":1', 1)
+        yield "substituted root key", data.replace(b'"operations":', b'"schema":', 1)
+        yield "extra key", encode(dict(listing, extra=True))
+        yield "missing key", data.replace(b',"pinVerified":true', b"", 1)
+        yield "false verification", data.replace(b'"pinVerified":true', b'"pinVerified":false', 1)
+        yield "wrong numeric type", data.replace(b'"release":1', b'"release":true', 1)
+        yield "wrong boolean type", data.replace(b'"pinVerified":true', b'"pinVerified":1', 1)
+        yield "schema version", data.replace(b'noko.connector.list/1', b'noko.connector.list/2', 1)
+        yield "input ceiling", data.replace(b'"inputCeiling":500000', b'"inputCeiling":500001', 1)
+        yield "output ceiling", data.replace(b'"outputCeiling":256', b'"outputCeiling":257', 1)
+        yield "effect", data.replace(b'"effect":"read"', b'"effect":"edit"', 1)
+        yield "field order", data.replace(b'"release":1,"schema":1', b'"schema":1,"release":1', 1)
+        yield "whitespace", data.replace(b'","operations"', b'", "operations"', 1)
+        yield "missing LF", data[:-1]
+        yield "CRLF", data[:-1] + b"\r\n"
+        yield "extra stdout", data + b"extra\n"
+
+    def test_historical_listing_rejects_byte_drift(self):
+        for label, changed in self.listing_mutations(self.old):
+            if changed == self.old:
+                continue
+            with self.subTest(label=label), self.assertRaisesRegex(ValueError, "historical listing SHA-256"):
+                self.adapter.current_listing(changed)
+        with self.assertRaisesRegex(ValueError, "historical listing SHA-256"):
+            self.adapter.current_listing(self.new)
+
+    def test_listing_validation_and_inverse_enforce_independent_checks(self):
+        # Simulate an incorrect digest update so shape checks are also exercised.
+        for label, changed in self.listing_mutations(self.old):
+            if changed == self.old or len(changed) > len(self.old) or not changed.endswith(b"\n"):
+                continue
+            padded = changed[:-1].ljust(len(self.old) - 1) + b"\n"
+            with self.subTest(label=label), patch.object(
+                self.adapter, "HISTORICAL_LIST_SHA256", hashlib.sha256(padded).hexdigest()
+            ), self.assertRaisesRegex(ValueError, "schema|row|duplicate JSON key"):
+                self.adapter.current_listing(padded)
+        with patch.object(self.adapter, "PDF_SPANS", ((981, 1045), self.SPANS[1])):
+            with self.assertRaisesRegex(ValueError, "pin spans"):
+                self.adapter.current_listing(self.old)
+        with patch.object(self.adapter, "splice_pdf_pins", side_effect=[self.new, self.new]):
+            with self.assertRaisesRegex(ValueError, "inverse differs"):
+                self.adapter.current_listing(self.old)
+        with patch.object(self.adapter, "CURRENT_LIST_SHA256", "0" * 64):
+            with self.assertRaisesRegex(ValueError, "current listing SHA-256"):
+                self.adapter.current_listing(self.old)
+
+    def test_frozen_captures_reject_hash_argv_origin_and_response_changes(self):
+        with tempfile.TemporaryDirectory(prefix="social-frozen-inputs-") as scratch:
+            here = Path(scratch) / "social"
+            here.mkdir()
+            social = here / self.social_file.name
+            shared = here.parent / "services" / self.shared_file.name
+            shared.parent.mkdir()
+
+            def rejects(path, changed, reason, *, reach_inner_check=False):
+                social.write_bytes(self.social_bytes)
+                shared.write_bytes(self.shared_bytes)
+                path.write_bytes(changed)
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(patch.object(self.adapter, "HERE", here))
+                    if reach_inner_check:
+                        name = "SOCIAL_SHA256" if path == social else "SHARED_SHA256"
+                        stack.enter_context(patch.object(self.adapter, name, hashlib.sha256(changed).hexdigest()))
+                    with self.assertRaisesRegex(ValueError, reason):
+                        self.adapter.Frozen()
+
+            for path, original in ((social, self.social_bytes), (shared, self.shared_bytes)):
+                with self.subTest(path=path.name):
+                    rejects(path, original + b" ", "capture SHA-256")
+                    duplicate = original.replace(b'"argv": [', b'"argv":[],"argv": [', 1)
+                    rejects(path, duplicate, "duplicate JSON key", reach_inner_check=True)
+                    capture = json.loads(original)
+                    capture["responses"][-1] = capture["responses"][0]
+                    rejects(path, json.dumps(capture).encode(), "duplicate capture argv", reach_inner_check=True)
+                    capture = json.loads(original)
+                    capture["revision"] = "0" * 40
+                    rejects(path, json.dumps(capture).encode(), "invalid capture", reach_inner_check=True)
+            for argv in self.SHARED:
+                with self.subTest(argv=argv):
+                    capture = json.loads(self.shared_bytes)
+                    row, = (row for row in capture["responses"] if tuple(row["argv"]) == argv)
+                    row["stdout"] += " "
+                    rejects(shared, json.dumps(capture).encode(), "response SHA-256", reach_inner_check=True)
+                    row["argv"].append("unexpected")
+                    rejects(shared, json.dumps(capture).encode(), "shared capture origins", reach_inner_check=True)
+            for argv in (*self.SHARED, self.LIST):
+                with self.subTest(argv=argv):
+                    capture = json.loads(self.social_bytes)
+                    row, = (row for row in capture["responses"] if tuple(row["argv"]) == argv)
+                    row["argv"].append("unexpected")
+                    rejects(social, json.dumps(capture).encode(), "social capture argv", reach_inner_check=True)
+                    row["argv"].pop()
+                    original_sha256 = row["sha256"]
+                    row["sha256"] = "0" * 64
+                    rejects(social, json.dumps(capture).encode(), "response SHA-256", reach_inner_check=True)
+                    row["sha256"] = original_sha256
+                    if argv == self.LIST:
+                        del row["stdout"]
+                    else:
+                        row["stdout"] = self.shared[argv].decode()
+                    rejects(social, json.dumps(capture).encode(), "response origin", reach_inner_check=True)
+
+    def test_discovery_compares_raw_stdout_and_enforces_cli_status(self):
+        class EndOfFrozenCalls(Exception):
+            pass
+
+        def discover(argv, stdout, *, stderr=b"", status=0, failure=AssertionError, popped=True):
+            frozen = self.adapter.Frozen()
+            seen = []
+            outputs = {**self.shared, self.LIST: self.new}
+
+            def run(command, **kwargs):
+                actual_argv = tuple(command[4:])
+                if actual_argv not in outputs:
+                    raise EndOfFrozenCalls(actual_argv)
+                seen.append(actual_argv)
+                if actual_argv == argv:
+                    return subprocess.CompletedProcess(command, status, stdout, stderr)
+                return subprocess.CompletedProcess(command, 0, outputs[actual_argv], b"")
+
+            with tempfile.TemporaryDirectory(prefix="social-frozen-cli-") as home, patch.object(
+                subprocess, "run", side_effect=run
+            ), self.assertRaises(failure):
+                self.adapter.check_discovery(self.adapter.CLI("/synthetic/noko", Path(home)), None,
+                                             self.adapter.Current(frozen))
+            order = (self.SHARED[0], self.LIST, *self.SHARED[1:])
+            checked = order if argv is None else order[:order.index(argv) + 1]
+            self.assertEqual(tuple(seen), checked)
+            self.assertEqual(set(frozen.pending), set(order) - set(checked if popped else checked[:-1]))
+
+        discover(None, b"", failure=EndOfFrozenCalls)
+        for label, changed in self.listing_mutations(self.new):
+            with self.subTest(label=label):
+                discover(self.LIST, changed)
+        discover(self.LIST, self.old)
+        discover(self.LIST, self.new, stderr=b"unexpected stderr", popped=False)
+        discover(self.LIST, self.new, status=1, popped=False)
+        for argv in self.SHARED:
+            with self.subTest(argv=argv):
+                discover(argv, self.shared[argv] + b" ")
+
+
 @unittest.skipUnless(Path("/usr/bin/sandbox-exec").is_file(), "macOS Seatbelt required for the actual shell entry")
 class LauncherControls(unittest.TestCase):
     def setUp(self):
