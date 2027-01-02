@@ -1875,12 +1875,16 @@ discovery_home :: proc(t: ^testing.T) -> (home: string, ok: bool) {
 	return
 }
 
-// One discovery of path, with what it held.
+// The caller keeps counter live through source use and cleanup. The diagnostic
+// is a literal or borrows the counter's backing arena.
 @(private = "file")
-discovered :: proc(a: mem.Allocator, path: string, sources: ^[dynamic]Source) -> (diagnostic: string, bytes: int) {
-	held := Held{backing = a}
-	diagnostic = discover("/", path, sources, mem.Allocator{held_proc, &held})
-	return diagnostic, held.bytes
+discovered :: proc(t: ^testing.T, counter: ^Held, path: string, sources: ^[dynamic]Source) -> (diagnostic: string, bytes: int) {
+	allocator := sources^.allocator
+	diagnostic = discover("/", path, sources, mem.Allocator{held_proc, counter})
+	bytes = counter.bytes
+	testing.expect(t, sources^.allocator.procedure == allocator.procedure && sources^.allocator.data == allocator.data,
+		"discovery must preserve the source array allocator")
+	return diagnostic, bytes
 }
 
 @(test)
@@ -1909,11 +1913,14 @@ import_discovery_holds_only_its_selection :: proc(t: ^testing.T) {
 		if !testing.expectf(t, fd >= 0, "entry %d was not made", index) {return}
 		posix.close(fd)
 	}
+	selection := Held{backing = a}
+	bundles := [2]Held{{backing = a}, {backing = a}}
 	sources := make([dynamic]Source)
 	defer delete(sources)
-	diagnostic, bytes := discovered(a, many, &sources)
+	diagnostic, bytes := discovered(t, &selection, many, &sources)
 	testing.expect_value(t, diagnostic, "")
 	testing.expectf(t, bytes < HELD_LIMIT, "%d bytes held for one selection", bytes)
+	testing.expect(t, bytes > 0 && bytes == selection.bytes)
 	selected := strings.concatenate({many, "/selected.json"}, context.temp_allocator)
 	testing.expect(t, len(sources) == 1 && sources[0].name == selected && sources[0].file == selected)
 
@@ -1927,13 +1934,15 @@ import_discovery_holds_only_its_selection :: proc(t: ^testing.T) {
 	bundle, bundle_made := listing_fixture(t, outer, "bundle", extras[:])
 	if !bundle_made {return}
 	expected := strings.concatenate({"failed importing '", bundle, "': the catalog cannot store 'a-extra'"}, context.temp_allocator)
-	for path in ([2]string{bundle, outer}) {
+	for path, index in ([2]string{bundle, outer}) {
 		clear(&sources)
-		refused, held := discovered(a, path, &sources)
+		refused, held := discovered(t, &bundles[index], path, &sources)
 		testing.expect_value(t, refused, expected)
 		testing.expect_value(t, len(sources), 0)
 		testing.expectf(t, held < HELD_LIMIT, "%d bytes held for a refused bundle", held)
+		testing.expect(t, held > 0 && held == bundles[index].bytes)
 	}
+	testing.expect_value(t, selection.bytes, bytes)
 }
 
 @(test)
@@ -1960,8 +1969,9 @@ import_discovery_refuses_the_first_failure_in_name_order :: proc(t: ^testing.T) 
 		{nested, strings.concatenate({"failed importing '", bundle, "': the catalog cannot store 'x'"}, context.temp_allocator)},
 	}
 	for row in rows {
+		counter := Held{backing = a}
 		sources := make([dynamic]Source, context.temp_allocator)
-		diagnostic, _ := discovered(a, row[0], &sources)
+		diagnostic, _ := discovered(t, &counter, row[0], &sources)
 		testing.expect_value(t, diagnostic, row[1])
 		testing.expect_value(t, len(sources), 0)
 	}
@@ -1994,8 +2004,9 @@ import_discovery_takes_eight_sources_and_refuses_nine :: proc(t: ^testing.T) {
 	for row in rows {
 		path, listed := listing_fixture(t, home, row.directory, row.files)
 		if !listed {return}
+		counter := Held{backing = a}
 		sources := make([dynamic]Source, context.temp_allocator)
-		diagnostic, _ := discovered(a, path, &sources)
+		diagnostic, _ := discovered(t, &counter, path, &sources)
 		switch row.failing {
 		case "":
 			testing.expectf(t, diagnostic == "", "%s: %s", row.directory, diagnostic)
@@ -2009,6 +2020,7 @@ import_discovery_takes_eight_sources_and_refuses_nine :: proc(t: ^testing.T) {
 		case:
 			expected := strings.concatenate({"failed importing '", path, "/", row.failing, "': only JSON workflow definitions are supported"}, context.temp_allocator)
 			testing.expectf(t, diagnostic == expected, "%s: %s", row.directory, diagnostic)
+			testing.expect_value(t, len(sources), 0)
 		}
 	}
 
@@ -2016,12 +2028,23 @@ import_discovery_takes_eight_sources_and_refuses_nine :: proc(t: ^testing.T) {
 	five, five_made := listing_fixture(t, home, "five", NINE[4:])
 	four, four_made := listing_fixture(t, home, "four", NINE[:4])
 	if !five_made || !four_made {return}
+	first_counter := Held{backing = a}
+	second_counter := Held{backing = a}
 	sources := make([dynamic]Source, context.temp_allocator)
-	first, _ := discovered(a, five, &sources)
-	second, _ := discovered(a, four, &sources)
+	first, first_bytes := discovered(t, &first_counter, five, &sources)
+	second, second_bytes := discovered(t, &second_counter, four, &sources)
 	testing.expect_value(t, first, "")
 	testing.expect_value(t, second, TOO_MANY)
-	testing.expect_value(t, len(sources), 5)
+	testing.expect(t, first_bytes > 0 && first_bytes == first_counter.bytes)
+	testing.expect(t, second_bytes > 0 && second_bytes == second_counter.bytes)
+	if !testing.expect_value(t, len(sources), 5) {return}
+	for source, index in sources {
+		split := strings.last_index_byte(source.name, '/')
+		expected := NINE[len(NINE) - 1 - index]
+		testing.expectf(t, split == len(five) && source.name[:split] == five && source.name[split+1:] == expected &&
+			source.file == source.name, "source %d after refusal: name %q, file %q, expected %s/%s",
+			index, source.name, source.file, five, expected)
+	}
 }
 
 // The transfer hooks borrow this plan only during the command call. An event's
