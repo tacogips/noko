@@ -20,7 +20,12 @@ AUTOMATIC_REASON = "imports quint-odin but is no program; raven verify runs no o
 LIBRARY_OWNERS = {
     "odin/cmd/noko": "verify:inboxproof",
     "odin/httpgrant": "verify:http-models",
+    "odin/runhost": "test:runhost",
+    "tests/taskproof/replay/authority": "verify:task-command-parity",
+    "tests/taskproof/replay/history": "verify:task-command-parity",
+    "tests/taskproof/replay/interrupt": "verify:task-command-parity",
     "tests/usage_route/replay": "test:usage-route",
+    "tests/watchproof/witness": "test:runhost",
 }
 INBOX_TASK = {
     "description": "Verify Inbox reply and relay against the retained Raven corpus",
@@ -109,12 +114,13 @@ class InboxRouteTests(unittest.TestCase):
         manifest.write_text(self.manifest)
         validate_plan(self.root, {}, plan, (".",), (".",))
         for path, owner in LIBRARY_OWNERS.items():
-            with self.subTest(owner=owner):
+            with self.subTest(path=path, owner=owner):
                 edge = f', "{owner}"'
                 self.assertIn(edge, self.manifest)
                 manifest.write_text(self.manifest.replace(edge, "", 1))
+                single = Plan({}, {path: AUTOMATIC_REASON}, set())
                 with self.assertRaisesRegex(ValueError, f"mandatory direct gate: {path}: {owner}"):
-                    validate_plan(self.root, {}, plan, (".",), (".",))
+                    validate_plan(self.root, {}, single, (".",), (".",))
 
         manifest.write_text(self.manifest.replace('run = "python -B tests/inboxproof/check.py"', 'run = ""', 1))
         with self.assertRaisesRegex(ValueError, "mandatory direct gate: odin/cmd/noko: verify:inboxproof"):

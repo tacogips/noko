@@ -1400,8 +1400,11 @@ assert not (blocked / '.raven').is_symlink()
             for label in (
                 "model tests/google_service/intent.qnt (simulate 1000x24)",
                 "proof odin/topicjobs/proofs/Jobs.lean",
-                "model odin/topicjobs/capacity.qnt (simulate 1000x60, 7 runs)",
-                "model odin/topicjobs/image_limit.qnt (simulate 1000x60, 3 runs)",
+                "check odin/topicjobs/capacity.qnt (legacy_safe: veil)",
+                "refute odin/topicjobs/capacity.qnt (safe: simulator, then veil)",
+                "check odin/topicjobs/image_limit.qnt (safe: veil)",
+                "check odin/topicjobs/image_limit.qnt (legacy_safe: veil)",
+                "refute odin/topicjobs/image_limit.qnt (safe: simulator, then veil)",
                 "replay tests/topic_jobs/capacity_replay (odin/topicjobs/capacity.qnt)",
                 "replay examples/counter_declarative (1 checked-in trace)",
                 "replay examples/kv_lease (1 checked-in trace)",

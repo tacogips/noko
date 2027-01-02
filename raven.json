@@ -43,6 +43,67 @@
     "odin/loopbaseline/baseline.qnt": {
       "invariant": "inv"
     },
+    "odin/topicjobs/capacity.qnt": [
+      {
+        "main": "topic_jobs_capacity",
+        "init": "init",
+        "step": "step",
+        "invariant": "safe",
+        "runs": "_run$",
+        "seed": 12345,
+        "samples": 1000,
+        "steps": 60
+      },
+      {
+        "main": "topic_jobs_capacity",
+        "init": "init_legacy",
+        "step": "step",
+        "invariant": "legacy_safe",
+        "verify": [
+          "legacy_safe"
+        ]
+      },
+      {
+        "main": "topic_jobs_capacity",
+        "init": "init",
+        "step": "step_admit_only",
+        "refute": [
+          "safe"
+        ]
+      }
+    ],
+    "odin/topicjobs/image_limit.qnt": [
+      {
+        "main": "topic_jobs_image_limit",
+        "init": "init",
+        "step": "step",
+        "invariant": "safe",
+        "verify": [
+          "safe"
+        ],
+        "runs": "_run$",
+        "seed": 12345,
+        "samples": 1000,
+        "steps": 60
+      },
+      {
+        "main": "topic_jobs_image_limit",
+        "init": "init_legacy",
+        "step": "step",
+        "invariant": "legacy_safe",
+        "verify": [
+          "legacy_safe"
+        ]
+      },
+      {
+        "main": "topic_jobs_image_limit",
+        "init": "init",
+        "step": "step_mark_only",
+        "refute": [
+          "safe"
+        ]
+      }
+    ],
     "odin/loopbaseline/findings.qnt": {
       "invariant": "inv"
     },

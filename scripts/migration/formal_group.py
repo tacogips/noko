@@ -23,7 +23,7 @@ RUN_TOTAL = re.compile(r"raven verify: (\d+) passed, (\d+) failed, (\d+) blocked
 REUSE_TOTAL = re.compile(r"(?:raven verify: )?(\d+) ran, (\d+) reused")
 PREDICTION_TOTAL = re.compile(r"raven verify: (\d+) would run, (\d+) would be reused")
 SIMULATION = re.compile(r'note: (\d+) (model was|models were) simulated only; "verify" in raven\.json adds a model checker')
-PART = re.compile(r"(proof|definitions|model|replay|build|bindings|codegen|extract|extraction|vectors|setup|tool) +(.+)")
+PART = re.compile(r"(proof|definitions|model|check|refute|replay|build|bindings|codegen|extract|extraction|vectors|setup|tool) +(.+)")
 TIME = re.compile(r" \(\d+(?:\.\d+)? s\)$")
 HIT = re.compile(r" (?:\[(?:reuse|reused)\]|\((?:reuse|reused|would reuse)\))$")
 MISS = re.compile(r" +(cannot be reused|would run)(?:: .+)?$")
@@ -83,6 +83,23 @@ def path_name(path):
     return path
 
 
+def group_jobs():
+    raw = os.environ.get("NOKO_FORMAL_JOBS", "1").strip()
+    if not raw.isdigit() or not (1 <= int(raw) <= 64):
+        raise ValueError(f"NOKO_FORMAL_JOBS must be an integer 1..64, got {raw!r}")
+    return str(int(raw))
+
+
+def valid_jobs_argv(argv, fresh, paths):
+    prefix = ["verify", *(["--fresh"] if fresh else []), "--jobs"]
+    if len(argv) != len(prefix) + 1 + len(paths) + 1:
+        return False
+    return (argv[1:1 + len(prefix)] == prefix
+            and argv[1 + len(prefix)].isdigit()
+            and 1 <= int(argv[1 + len(prefix)]) <= 64
+            and argv[2 + len(prefix):] == paths)
+
+
 def words_without_modes(flags):
     if not isinstance(flags, list) or not all(isinstance(flag, str) for flag in flags):
         raise ValueError("expected an array of Odin flags")
@@ -101,8 +118,8 @@ def config_at(root, required):
     for path, choices in config.get("models", {}).items():
         path_name(path)
         variants = choices if isinstance(choices, list) else [choices]
-        if not variants or any(not isinstance(v, dict) or {"verify", "refute", "engine"} & v.keys() for v in variants):
-            raise ValueError(f"only simulation and named runs are admitted in models.{path}")
+        if not variants or any(not isinstance(v, dict) or "engine" in v for v in variants):
+            raise ValueError(f"only simulation and Veil/Rust checks are admitted in models.{path}")
     words_without_modes(shlex.split(os.environ.get("RAVEN_ODIN_FLAGS", "")))
     words_without_modes(config.get("odin_flags", []))
     for path, replay in config.get("replays", {}).items():
@@ -121,10 +138,10 @@ def parse_part(line):
             or (sep and not detail.endswith(")"))):
         raise ValueError(f"invalid Raven part label: {line}")
     if kind in {"tool", "setup"}:
-        allowed = {"quint", "worker", "init"}
+        allowed = {"quint", "worker", "init", "veil"}
         if kind == "setup":
             allowed.add("quint-odin")
-        if SEARCH.search(body) or body not in allowed:
+        if body not in allowed:
             raise ValueError(f"unsupported Raven setup: {line}")
     return Part(kind, path_name(path), " (" + detail if sep else "")
 
@@ -309,7 +326,9 @@ def read_input_advice(line, path):
 def check_simulation_note(plan, notes):
     if not notes:
         return
-    count = sum(p.kind == "model" and p.detail.startswith(" (simulate ") for p in plan.parts.values())
+    verified = {p.path for p in plan.parts.values() if p.kind in {"check", "refute"}}
+    count = sum(p.kind == "model" and p.detail.startswith(" (simulate ") and p.path not in verified
+                for p in plan.parts.values())
     note = SIMULATION.fullmatch(notes[0])
     if (len(notes) != 1 or not count or int(note[1]) != count
             or note[2] != ("model was" if count == 1 else "models were")):
@@ -403,6 +422,10 @@ def parse_run(log, plan, fresh):
         if SIMULATION.fullmatch(line) and (not native or counts is not None):
             notes.append(line)
             continue
+        if native and line.startswith("note model ") and ": " in line:
+            model_path = line[len("note model "):].partition(": ")[0]
+            if any(part.kind == "model" and part.path == model_path for part in plan.parts.values()):
+                continue
         match = RUN_TOTAL.fullmatch(line)
         if match and totals is None:
             totals = tuple(map(int, match.groups()[:5]))
@@ -1171,8 +1194,7 @@ def manifest_ok(index, folder, key, label, inputs, validated, cache):
             paths = row["paths"]
             if (not check_streams(listing, attempt / "list") or not check_streams(execution, attempt / "run")
                     or listing["argv"][1:] != ["verify", "--list", *paths]
-                    or execution["argv"][1:] != ["verify", *(["--fresh"] if row["fresh"] else []),
-                                                  "--jobs", "1", *paths]
+                    or not valid_jobs_argv(execution["argv"], row["fresh"], paths)
                     or listing["argv"][0] != execution["argv"][0]):
                 return None
             plan = parse_list(Path(listing["streams"]["stdout"]["path"]))
@@ -1364,7 +1386,7 @@ def dispatch(formal, gate, groups=GROUPS):
             def execute(attempt, listed, current, paths, force, reason, candidates=None):
                 command, log = launch(formal, attempt, "run",
                                       [str(raven), "verify", *(["--fresh"] if force else []),
-                                       "--jobs", "1", *paths])
+                                       "--jobs", group_jobs(), *paths])
                 show(command)
                 row = dict(version=2, gate=gate, paths=paths, inventory=current.inventory(), listing=listed,
                            execution=command, exit=command["exit"], fresh=force, reason=reason, products=[],
