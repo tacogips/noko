@@ -217,8 +217,10 @@ locked :: proc(t: ^Transaction, write: bool, data: rawptr, recheck: Recheck, app
 	allocator := virtual.arena_allocator(&arena)
 	image, err := new(jobs.Image, allocator)
 	if err != nil {return {.IO, 0, false}}
+	before_pending := 0
 	if !t.fresh {
 		if failure := load(t, image, allocator); failure != .None {return {failure, 0, false}}
+		before_pending = protected_pending(image)
 	} else if !sync(t.lock) || !current(t) {
 		return {.IO, 0, false}
 	}
@@ -235,6 +237,9 @@ locked :: proc(t: ^Transaction, write: bool, data: rawptr, recheck: Recheck, app
 	if !write {return {.Denied, 0, false}}
 	bytes, failure := encode(image, t.header, allocator)
 	if failure != .None {return {failure, 0, false}}
+	if failure = image_budget_ok(len(bytes), image, before_pending, allocator); failure != .None {
+		return {failure, 0, false}
+	}
 	failure = publish(t, bytes[:], data, recheck)
 	if failure != .None {return {failure, 0, false}}
 	return result

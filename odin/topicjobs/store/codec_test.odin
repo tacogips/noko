@@ -749,5 +749,6 @@ codec_capacity :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin {
 		capacity_transaction(t, fixture, false)
 		capacity_transaction(t, fixture, true)
+		codec_byte_budget(t)
 	}
 }
