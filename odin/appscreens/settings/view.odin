@@ -737,10 +737,10 @@ outcome_note :: proc(s: ^Screen_State, verb: u8, code: u8, name: ^lc.Profile_Nam
 screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> bool {
 	s := (^Screen_State)(state)
 	if s.connections.opened {
-		return connections_event(&s.connections, v, e)
+		return connections_event(s, v, e)
 	}
 	if e.kind == .Click && e.target.kind == CONNECTIONS_OPEN {
-		return connections_event(&s.connections, v, e)
+		return connections_event(s, v, e)
 	}
 	switch e.kind {
 	case .Click:

@@ -419,6 +419,11 @@ connection_test_rig :: proc(r: ^Connection_Test_Rig, c: ^Connections, fake: ^Con
 @(private)
 connection_test_frame :: proc(t: ^testing.T, r: ^Connection_Test_Rig) {
 	connection_test_feed(t, r)
+	connection_test_capture(t, r)
+}
+
+@(private)
+connection_test_capture :: proc(t: ^testing.T, r: ^Connection_Test_Rig) {
 	pixels, err := appshell.shell_capture(r.sh, 1380, 840, 1)
 	testing.expect_value(t, err, paint.Error.None)
 	paint.release(&pixels)
