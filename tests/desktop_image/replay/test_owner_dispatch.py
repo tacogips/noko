@@ -15,6 +15,7 @@ from unittest.mock import patch
 import alias_capture
 from alias_evidence import INIT, REQUIRED, VARS
 import check
+import check_modes
 from derive_inventory import canonical, digest
 import held
 from held import Archive, read
@@ -23,6 +24,9 @@ from inventory import HERE, MODEL, ROOT, Entry, Input, Inventory, Rejected
 import probes
 import review_schema_v1 as schema
 from test_corpus_compare import wire
+
+
+CHECKED, SPEED = check_modes.given(("none", "speed"))
 
 
 dispatch = check.dispatch
@@ -55,7 +59,7 @@ class OwnerDispatchTest(unittest.TestCase):
         self.archive_root = self.root / "archive"
         self.history_root = self.root / "original"
         self.mutations = self.root / "mutations"
-        self.modes = ("none", "speed") if release else ("none",)
+        self.modes = (CHECKED, SPEED) if release else ("none",)
         self.enterContext(patch.dict(os.environ, ODIN_CHECK_RELEASE="1" if release else ""))
         self.children = []
         self.origins = {}
@@ -772,7 +776,7 @@ class OwnerDispatchTest(unittest.TestCase):
 
     def test_stage_rejects_invalid_index_and_incomplete_review_before_children(self):
         self.setup_owner(staged=True)
-        for key, value in (("revision", RAVEN), ("raven", REVISION), ("modes", ["none", "speed"])):
+        for key, value in (("revision", RAVEN), ("raven", REVISION), ("modes", [CHECKED, SPEED])):
             with self.subTest(key=key), self.assertRaisesRegex(Rejected, f"index.{key}"):
                 self.run_stage(self.stage_index(validate=False, **{key: value}))
         records = deepcopy(self.review)
@@ -873,7 +877,7 @@ class OwnerDispatchTest(unittest.TestCase):
         self.assertFalse((self.run / "aggregate.json").exists())
 
     def test_stage_refuses_changed_speed_comparison(self):
-        self.assert_stage_drift("speed/corpus-comparison.json", "evidence changed")
+        self.assert_stage_drift(f"{SPEED}/corpus-comparison.json", "evidence changed")
 
     def test_stage_refuses_changed_alias_evidence(self):
         self.assert_stage_drift("none/aliases/alias-evidence.json", "evidence changed")
@@ -968,9 +972,9 @@ class OwnerDispatchTest(unittest.TestCase):
         self.setup_owner(release=True)
         self.produce()
         self.run_mode("none")
-        self.build_mode("speed")
-        self.assert_latched(self.owner.invoke, "speed-held-directed-0")
-        self.assert_latched(self.owner.compare_mode, "speed")
+        self.build_mode(SPEED)
+        self.assert_latched(self.owner.invoke, f"{SPEED}-held-directed-0")
+        self.assert_latched(self.owner.compare_mode, SPEED)
 
     def ready_for_probes(self):
         self.setup_owner()

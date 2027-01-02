@@ -10,8 +10,12 @@ import unittest
 from unittest.mock import patch
 
 import review_index
+import check_modes
 import review_schema_v1 as schema
 from inventory import Input
+
+
+CHECKED, SPEED = check_modes.given(("none", "speed"))
 
 
 HERE = Path(__file__).resolve().parent
@@ -63,7 +67,7 @@ class ReviewIndexTest(unittest.TestCase):
                 sources = targets[target]["dependencies"]["source_files"]
                 sources[str(image / "types.odin")] = image_closure[str(image / "types.odin")]
             self.records["diagnostic"]["dependencies"][mode] = deepcopy(targets["replay"]["dependencies"])
-        self.modes = ("none", "speed")
+        self.modes = (CHECKED, SPEED)
         self.revision = self.index["revision"]
         self.raven = self.index["raven"]
 
@@ -85,18 +89,18 @@ class ReviewIndexTest(unittest.TestCase):
     def load(self, index, **overrides):
         expected = dict(checkout=self.checkout, revision=self.revision, raven=self.raven,
                         modes=self.modes, archive=self.archive, tracked_sources=self.tracked)
-        with patch.dict(os.environ, {"ODIN_CHECK_RELEASE": "1" if "speed" in self.modes else ""}):
+        with patch.dict(os.environ, {"ODIN_CHECK_RELEASE": "1" if SPEED in self.modes else ""}):
             return review_index.load_index(index, **(expected | overrides))
 
     def test_reads_and_retains_all_raw_marks_in_both_policies(self):
-        for modes in (("none", "speed"), ("none",)):
+        for modes in ((CHECKED, SPEED), ("none",)):
             with self.subTest(modes=modes):
                 self.modes = modes
                 self.index["modes"] = list(modes)
                 if modes == ("none",):
-                    del self.records["diagnostic"]["dependencies"]["speed"]
-                    del self.records["builds"]["byMode"]["speed"]
-                    del self.records["rosters"]["byMode"]["speed"]
+                    del self.records["diagnostic"]["dependencies"][SPEED]
+                    del self.records["builds"]["byMode"][SPEED]
+                    del self.records["rosters"]["byMode"][SPEED]
                 pin = self.write_bundle()
                 checked = self.load(pin)
                 self.assertEqual(checked.index_mark.sha256, pin.sha256)
@@ -133,7 +137,7 @@ class ReviewIndexTest(unittest.TestCase):
             ("version", 2, r"index\.version"),
             ("revision", "3" * 40, r"index\.revision"),
             ("raven", "4" * 40, r"index\.raven"),
-            ("modes", ["speed", "none"], r"index\.modes"),
+            ("modes", [SPEED, CHECKED], r"index\.modes"),
             ("modes", ["none"], r"index\.modes"),
             ("comparisons", original["builds"], "repeated review path"),
         ):

@@ -5,7 +5,8 @@ from pathlib import Path
 import stat
 
 import review_schema_v1 as schema
-from inventory import MAX_BYTES, Case, Entry, Input, Inventory, Rejected, _require, check_modes
+from inventory import MAX_BYTES, Case, Entry, Input, Inventory, Rejected, _require
+import check_modes
 from held import directory, identity, read, recheck, canonical, read_trace
 from alias_evidence import EvidenceError, invalid_number, unique_object
 from derive_inventory import digest

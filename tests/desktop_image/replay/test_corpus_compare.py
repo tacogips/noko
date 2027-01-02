@@ -9,7 +9,8 @@ from unittest.mock import patch
 
 import corpus_compare as comparison
 from corpus_compare import compare_corpora
-from inventory import MAX_BYTES, Case, Entry, Input, Inventory, Rejected, check_modes
+from inventory import MAX_BYTES, Case, Entry, Input, Inventory, Rejected
+import check_modes
 from held import canonical
 from alias_evidence import INIT, VARS
 from derive_inventory import digest

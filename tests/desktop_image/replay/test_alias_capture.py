@@ -12,12 +12,16 @@ import unittest
 from unittest.mock import patch
 
 import check
+import check_modes
 import alias_capture
 from alias_evidence import INIT, VARS
 from derive_inventory import canonical, digest
 from held import Archive
 from inventory import MAX_BYTES, MODEL, Case, Entry, Input, Inventory, Rejected, TraceSet, VECTOR, _commands
 from test_corpus_compare import wire
+
+
+CHECKED, SPEED = check_modes.given(("none", "speed"))
 
 
 class AliasCaptureTest(unittest.TestCase):
@@ -95,19 +99,19 @@ class AliasCaptureTest(unittest.TestCase):
         self.inventory = Inventory(entries["directed"], entries["random"])
         self.archive = Archive(self.archive_path, self.inventory)
         self.profile_body = profile
-        modes = ("none", "speed") if release else ("none",)
+        modes = (CHECKED, SPEED) if release else ("none",)
         if release:
             patcher = patch.dict(os.environ, ODIN_CHECK_RELEASE="1")
             patcher.start()
             self.addCleanup(patcher.stop)
-            speed = self.run / "speed"
+            speed = self.run / SPEED
             for path in (speed, speed / "snapshots", *(speed / "snapshots" / lane for lane in self.files)):
                 check.dispatch._mkdir(path)
             for lane, name in self.files.items():
                 relative = Path("snapshots") / lane / name
                 self.write(speed / relative, (self.mode_dir / relative).read_bytes())
                 roster.extend(_commands(speed / "desktop-image-replay", speed / "snapshots" / lane,
-                                        f"held-{lane}", entries[lane], "speed"))
+                                        f"held-{lane}", entries[lane], SPEED))
         self.plan = check.Plan(tuple(producers), tuple(roster), ())
         self.fake_runs = []
 
@@ -245,38 +249,38 @@ class AliasCaptureTest(unittest.TestCase):
     def test_release_replay_requires_its_own_comparison_after_aliases(self):
         child = self.release_boundary()
         with self.assertRaisesRegex(Rejected, "unexpected ordered dispatch"):
-            self.owner.invoke("speed-held-directed-0")
+            self.owner.invoke(f"{SPEED}-held-directed-0")
         child.assert_not_called()
         with self.assertRaisesRegex(Rejected, "incomplete ordered dispatch"):
             self.owner.finish()
 
     def test_release_comparison_binds_its_snapshot_before_replay(self):
         child = self.release_boundary()
-        descriptor = self.owner.compare_mode("speed")
+        descriptor = self.owner.compare_mode(SPEED)
         report = json.loads(Path(descriptor["path"]).read_bytes())
         self.assertIs(report["equal"], True)
-        self.assertEqual(report["mode"], "speed")
+        self.assertEqual(report["mode"], SPEED)
         self.assertEqual(report["files"][0]["held"]["path"],
-                         str(self.run / "speed/snapshots/directed" / self.files["directed"]))
+                         str(self.run / SPEED / "snapshots/directed" / self.files["directed"]))
         self.assertEqual(report["files"][0]["current"]["path"],
                          str(self.run / "current/products/directed" / self.files["directed"]))
         ordinal = len(self.owner._entries) - 1
         entry = json.loads((self.owner._journal / f"{ordinal}.json").read_bytes())
         self.assertEqual(entry, {"ordinal": ordinal, "phase": "comparison", "record": descriptor})
-        self.owner.invoke("speed-held-directed-0")
-        child.assert_called_once_with(self.owner, "speed-held-directed-0")
+        self.owner.invoke(f"{SPEED}-held-directed-0")
+        child.assert_called_once_with(self.owner, f"{SPEED}-held-directed-0")
         self.assertEqual(self.fake_runs, ["image-directed", "image-random"])
 
     def test_release_snapshot_drift_blocks_replay_even_after_a_good_default_comparison(self):
         child = self.release_boundary()
-        snapshot = self.run / "speed/snapshots/random" / self.files["random"]
+        snapshot = self.run / SPEED / "snapshots/random" / self.files["random"]
         snapshot.write_bytes(b"wrong bytes")
         with self.assertRaises(Rejected):
-            self.owner.compare_mode("speed")
+            self.owner.compare_mode(SPEED)
         with self.assertRaisesRegex(Rejected, "unexpected ordered dispatch"):
-            self.owner.invoke("speed-held-directed-0")
+            self.owner.invoke(f"{SPEED}-held-directed-0")
         child.assert_not_called()
-        report = json.loads((self.run / "speed/corpus-comparison.json").read_bytes())
+        report = json.loads((self.run / SPEED / "corpus-comparison.json").read_bytes())
         self.assertIs(report["equal"], False)
         self.assertEqual(report["file"], self.files["random"])
 
