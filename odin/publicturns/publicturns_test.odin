@@ -7,8 +7,8 @@ package publicturns
 // provider is used. Tests run on one thread; the two-turn test makes its own
 // threads and waits for events, never for a fixed time.
 //
-// lifetime: every Side lives on the stack of its test and the threads that use
-// it are joined before that test returns. g_rig is static and reset per test.
+// lifetime: the serial fixture owns static observations and a separate static Gate.
+// Each Side lives on its caller's stack until all users have returned or joined.
 
 import "core:encoding/json"
 import "core:fmt"
@@ -38,12 +38,14 @@ Rig :: struct {
 	order:          u32, // atomic event counter
 	supervises:     int, // atomic
 	supervise_fail: bool,
-	gate:           ^Gate,
 	holder_supervise: u64, // atomic
 }
 
 @(private = "file")
 g_rig: Rig
+
+@(private = "file")
+g_rig_gate: Gate
 
 // One turn: its stop sources, script and observations.
 @(private = "file")
@@ -101,9 +103,16 @@ side_new :: proc(id: u32) -> Side {
 }
 
 @(private = "file")
-rig_reset :: proc(gate: ^Gate) {
+rig_reset :: proc() {
 	g_rig = {}
-	g_rig.gate = gate
+}
+
+// Start a case after the previous calls have returned and workers have joined.
+@(private = "file")
+fresh_gate :: proc() -> ^Gate {
+	sync.atomic_store(&g_rig_gate.holder, u64(0))
+	sync.atomic_store(&g_rig_gate.last, u64(0))
+	return &g_rig_gate
 }
 
 @(private = "file")
@@ -175,7 +184,7 @@ f_read :: proc(user: rawptr, buf: []u8) -> (int, http.Io_Status) {
 f_write :: proc(user: rawptr, buf: []u8) -> (int, http.Io_Status) {
 	s := (^Side)(user)
 	if s.writes == 0 {
-		s.holder_first_write = sync.atomic_load(&g_rig.gate.holder)
+		s.holder_first_write = sync.atomic_load(&g_rig_gate.holder)
 	}
 	s.writes += 1
 	return len(buf), .Ok
@@ -222,7 +231,7 @@ f_unreserve :: proc(h: pt.Handle) -> bool {
 	s := (^Side)(rawptr(h))
 	sync.atomic_add(&s.drops, 1)
 	note(s, 'u')
-	s.holder_drop = sync.atomic_load(&g_rig.gate.holder)
+	s.holder_drop = sync.atomic_load(&g_rig_gate.holder)
 	if s.drop_miss {
 		return false
 	}
@@ -242,7 +251,7 @@ f_release :: proc(h: ^pt.Handle) {
 	s := (^Side)(rawptr(h^))
 	sync.atomic_add(&s.releases, 1)
 	note(s, 'R')
-	s.holder_release = sync.atomic_load(&g_rig.gate.holder)
+	s.holder_release = sync.atomic_load(&g_rig_gate.holder)
 	_, _ = sync.atomic_compare_exchange_strong(&g_rig.slot, s.id, 0)
 	s.release_order = sync.atomic_add(&g_rig.order, 1) + 1
 	if !s.keep_handle {
@@ -253,7 +262,7 @@ f_release :: proc(h: ^pt.Handle) {
 @(private = "file")
 f_supervise :: proc() -> bool {
 	sync.atomic_add(&g_rig.supervises, 1)
-	sync.atomic_store(&g_rig.holder_supervise, sync.atomic_load(&g_rig.gate.holder))
+	sync.atomic_store(&g_rig.holder_supervise, sync.atomic_load(&g_rig_gate.holder))
 	return !g_rig.supervise_fail
 }
 
@@ -301,10 +310,10 @@ each_route_has_one_destination :: proc(t: ^testing.T) {
 @(test)
 only_gemini_gets_the_model_at_open :: proc(t: ^testing.T) {
 	for route in ([2]adapter.Route{.Gemini, .OpenAi}) {
-		g: Gate
-		rig_reset(&g)
+		g := fresh_gate()
+		rig_reset()
 		s := side_new(1)
-		turn(&g, &s, route)
+		turn(g, &s, route)
 		testing.expect_value(t, s.dest, destination_of(route))
 		testing.expect_value(t, string(s.model[:s.model_len]), "m-1" if route == .Gemini else "")
 	}
@@ -312,17 +321,17 @@ only_gemini_gets_the_model_at_open :: proc(t: ^testing.T) {
 
 @(test)
 a_successful_turn_opens_the_gate_before_the_first_request_byte :: proc(t: ^testing.T) {
-	g: Gate
-	rig_reset(&g)
+	g := fresh_gate()
+	rig_reset()
 	s := side_new(1)
-	turn(&g, &s)
+	turn(g, &s)
 	testing.expect_value(t, s.fail.err, http.Error.None)
 	testing.expect_value(t, string(s.steps[:s.step_count]), "ordiR")
 	testing.expect(t, s.writes > 0)
 	testing.expect_value(t, s.holder_first_write, u64(0))
 	testing.expect(t, s.end.clean && !s.end.possible_write)
 	testing.expect_value(t, sync.atomic_load(&g_rig.supervises), 0)
-	free_gate(t, &g)
+	free_gate(t, g)
 }
 
 @(test)
@@ -331,27 +340,27 @@ every_refused_open_or_reservation_frees_the_gate_without_a_dial :: proc(t: ^test
 		if st == .Ok {
 			continue
 		}
-		g: Gate
-		rig_reset(&g)
+		g := fresh_gate()
+		rig_reset()
 		s := side_new(1)
 		s.open_status = st
-		turn(&g, &s)
+		turn(g, &s)
 		want := http.Error.Timeout if st == .Time else (http.Error.Allocation if st == .Allocation else http.Error.Policy_Denied)
 		testing.expectf(t, s.fail.err == want && s.fail.phase == .Dial, "open %v gave %v", st, s.fail)
 		testing.expect_value(t, sync.atomic_load(&s.dials), u32(0))
 		testing.expect_value(t, sync.atomic_load(&s.releases), u32(0))
 		testing.expect_value(t, s.writes, 0)
-		free_gate(t, &g)
+		free_gate(t, g)
 	}
 	for st in pt.Reserve_Status {
 		if st == .Ok {
 			continue
 		}
-		g: Gate
-		rig_reset(&g)
+		g := fresh_gate()
+		rig_reset()
 		s := side_new(1)
 		s.reserve_status = st
-		turn(&g, &s)
+		turn(g, &s)
 		want := http.Error.Policy_Denied
 		#partial switch st {
 		case .Timeout:             want = .Timeout
@@ -362,25 +371,26 @@ every_refused_open_or_reservation_frees_the_gate_without_a_dial :: proc(t: ^test
 		testing.expect_value(t, sync.atomic_load(&s.dials), u32(0))
 		testing.expect_value(t, sync.atomic_load(&s.releases), u32(1))
 		testing.expect_value(t, s.writes, 0)
-		free_gate(t, &g)
+		free_gate(t, g)
 	}
 }
 
 @(test)
 a_failed_dial_keeps_the_gate_until_release_and_supervise :: proc(t: ^testing.T) {
-	g: Gate
-	rig_reset(&g)
+	g := fresh_gate()
+	rig_reset()
 	s := side_new(1)
 	s.dial_error = .Connect
 	s.result.fault = .Connect
-	turn(&g, &s)
+	turn(g, &s)
 	testing.expect_value(t, s.fail.err, http.Error.Connect)
 	testing.expect(t, s.holder_release != 0)
 	testing.expect_value(t, sync.atomic_load(&g_rig.supervises), 1)
 	testing.expect_value(t, sync.atomic_load(&g_rig.holder_supervise), s.holder_release)
 	testing.expect_value(t, s.writes, 0)
 	testing.expect(t, !s.end.clean)
-	free_gate(t, &g)
+	free_gate(t, g)
+	testing.expect_value(t, sync.atomic_load(&g.last), u64(1))
 }
 
 // Also the two-thread case: A holds the gate while B asks, and A's dial only
@@ -412,8 +422,8 @@ job_run :: proc(j: Job) {
 @(private = "file")
 two_turns :: proc(a, b: ^Side, g: ^Gate, late := false) -> bool {
 	a.other = b
-	// lifetime: g, a and b are the caller's and both threads are joined before
-	// this returns, so a.left_dial outlives B's wait.
+	// lifetime: g points to the static fixture Gate. The caller owns a and b.
+	// Each started worker is joined before return, so a.other stays valid.
 	first := thread.create_and_start_with_poly_data(Job{g = g, s = a}, job_run)
 	if first == nil {
 		return false
@@ -424,7 +434,7 @@ two_turns :: proc(a, b: ^Side, g: ^Gate, late := false) -> bool {
 		}
 		time.sleep(time.Millisecond)
 	}
-	// lifetime: as for first, after points into the caller's a.
+	// lifetime: after points into the caller's a and stays valid until B joins.
 	second := thread.create_and_start_with_poly_data(Job{g = g, s = b, after = &a.left_dial if late else nil}, job_run)
 	if second != nil {
 		thread.destroy(second) // joins
@@ -435,12 +445,12 @@ two_turns :: proc(a, b: ^Side, g: ^Gate, late := false) -> bool {
 
 @(test)
 a_waiting_turn_reserves_only_after_a_failed_turn_released :: proc(t: ^testing.T) {
-	g: Gate
-	rig_reset(&g)
+	g := fresh_gate()
+	rig_reset()
 	a, b := side_new(1), side_new(2)
 	a.dial_error = .Connect
 	a.result.fault = .Connect
-	if !testing.expect(t, two_turns(&a, &b, &g), "setup: the two turns never met") {
+	if !testing.expect(t, two_turns(&a, &b, g), "setup: the two turns never met") {
 		return
 	}
 	testing.expect(t, a.blocked, "B was not made to wait for the gate")
@@ -448,15 +458,15 @@ a_waiting_turn_reserves_only_after_a_failed_turn_released :: proc(t: ^testing.T)
 	testing.expect_value(t, b.fail.err, http.Error.None)
 	testing.expect(t, b.reserve_order > a.release_order)
 	testing.expect_value(t, sync.atomic_load(&g_rig.supervises), 1)
-	free_gate(t, &g)
+	free_gate(t, g)
 }
 
 @(test)
 two_turns_never_share_the_trust_slot :: proc(t: ^testing.T) {
-	g: Gate
-	rig_reset(&g)
+	g := fresh_gate()
+	rig_reset()
 	a, b := side_new(1), side_new(2)
-	if !testing.expect(t, two_turns(&a, &b, &g), "setup: the two turns never met") {
+	if !testing.expect(t, two_turns(&a, &b, g), "setup: the two turns never met") {
 		return
 	}
 	testing.expect(t, a.blocked, "B was not made to wait for the gate")
@@ -464,63 +474,64 @@ two_turns_never_share_the_trust_slot :: proc(t: ^testing.T) {
 	testing.expect_value(t, a.fail.err, http.Error.None)
 	testing.expect_value(t, b.fail.err, http.Error.None)
 	testing.expect_value(t, sync.atomic_load(&a.dials) + sync.atomic_load(&b.dials), u32(2))
-	free_gate(t, &g)
+	free_gate(t, g)
+	testing.expect_value(t, sync.atomic_load(&g.last), u64(2))
 }
 
 // The control of the setup: B asks only after A stopped waiting for it.
 @(test)
 a_late_second_turn_fails_the_setup :: proc(t: ^testing.T) {
-	g: Gate
-	rig_reset(&g)
+	g := fresh_gate()
+	rig_reset()
 	a, b := side_new(1), side_new(2)
 	a.meet_steps = 20
-	testing.expect(t, !two_turns(&a, &b, &g, late = true), "turns that never met were accepted")
+	testing.expect(t, !two_turns(&a, &b, g, late = true), "turns that never met were accepted")
 	testing.expect(t, !a.blocked)
 	testing.expect_value(t, sync.atomic_load(&b.refused_slot), u32(0))
-	free_gate(t, &g)
+	free_gate(t, g)
 }
 
 @(test)
 a_failed_drain_still_frees_the_gate :: proc(t: ^testing.T) {
-	g: Gate
-	rig_reset(&g)
+	g := fresh_gate()
+	rig_reset()
 	g_rig.supervise_fail = true
 	s := side_new(1)
 	s.dial_error = .Connect
 	s.result.fault = .Connect
-	turn(&g, &s)
+	turn(g, &s)
 	testing.expect(t, !s.end.clean)
 	testing.expect_value(t, sync.atomic_load(&g_rig.supervises), 1)
-	free_gate(t, &g)
+	free_gate(t, g)
 }
 
 @(test)
 a_request_refused_before_the_dial_releases_once :: proc(t: ^testing.T) {
-	g: Gate
-	rig_reset(&g)
+	g := fresh_gate()
+	rig_reset()
 	s := side_new(1)
 	req := request()
 	req.uri = "not a url"
-	resp, fail, _ := perform_ops(FAKE_OPS, &g, .OpenAi, "m-1", control_of(&s), req, context.allocator)
+	resp, fail, _ := perform_ops(FAKE_OPS, g, .OpenAi, "m-1", control_of(&s), req, context.allocator)
 	if fail.err == .None {
 		http.response_destroy(&resp)
 	}
 	testing.expect_value(t, fail.phase, http.Phase.Validate)
 	testing.expect_value(t, sync.atomic_load(&s.dials), u32(0))
 	testing.expect_value(t, sync.atomic_load(&s.releases), u32(1))
-	free_gate(t, &g)
+	free_gate(t, g)
 }
 
 @(test)
 a_reservation_never_dialed_is_dropped_before_inspect :: proc(t: ^testing.T) {
 	for miss in ([?]bool{false, true}) {
-		g: Gate
-		rig_reset(&g)
+		g := fresh_gate()
+		rig_reset()
 		s := side_new(1)
 		s.drop_miss = miss
 		req := request()
 		req.uri = "not a url"
-		resp, fail, end := perform_ops(FAKE_OPS, &g, .OpenAi, "m-1", control_of(&s), req, context.allocator)
+		resp, fail, end := perform_ops(FAKE_OPS, g, .OpenAi, "m-1", control_of(&s), req, context.allocator)
 		if fail.err == .None {
 			http.response_destroy(&resp)
 		}
@@ -535,7 +546,7 @@ a_reservation_never_dialed_is_dropped_before_inspect :: proc(t: ^testing.T) {
 			testing.expect_value(t, sync.atomic_load(&g_rig.holder_supervise), s.holder_drop)
 		}
 		testing.expect_value(t, sync.atomic_load(&g_rig.slot), u32(0))
-		free_gate(t, &g)
+		free_gate(t, g)
 	}
 }
 
@@ -543,23 +554,23 @@ a_reservation_never_dialed_is_dropped_before_inspect :: proc(t: ^testing.T) {
 @(test)
 a_dialed_reservation_is_never_dropped :: proc(t: ^testing.T) {
 	for dial_error in ([?]http.Error{.None, .Connect}) {
-		g: Gate
-		rig_reset(&g)
+		g := fresh_gate()
+		rig_reset()
 		s := side_new(1)
 		s.dial_error = dial_error
 		s.result.fault = .Connect if dial_error != .None else .None
-		turn(&g, &s)
+		turn(g, &s)
 		testing.expect_value(t, sync.atomic_load(&s.drops), u32(0))
 		testing.expect_value(t, sync.atomic_load(&s.dials), u32(1))
-		free_gate(t, &g)
+		free_gate(t, g)
 	}
 }
 
 @(private = "file")
 unclean_turn :: proc(t: ^testing.T, s: ^Side, label: string) {
-	g: Gate
-	rig_reset(&g)
-	turn(&g, s)
+	g := fresh_gate()
+	rig_reset()
+	turn(g, s)
 	testing.expectf(t, !s.end.clean, "%s: reported clean", label)
 	supervises := sync.atomic_load(&g_rig.supervises)
 	testing.expectf(t, supervises == 1, "%s: supervise %d", label, supervises)
@@ -592,11 +603,11 @@ any_fault_or_fact_makes_the_end_unclean :: proc(t: ^testing.T) {
 
 @(test)
 the_counts_and_the_write_latch_come_from_the_session :: proc(t: ^testing.T) {
-	g: Gate
-	rig_reset(&g)
+	g := fresh_gate()
+	rig_reset()
 	s := side_new(1)
 	s.result = pt.Result{dials = 1, writes = 7, possible_write = true}
-	turn(&g, &s)
+	turn(g, &s)
 	testing.expect_value(t, s.end.dials, 1)
 	testing.expect_value(t, s.end.writes, 7)
 	testing.expect(t, s.end.possible_write)
@@ -611,23 +622,28 @@ a_stopped_turn_never_opens_a_session_behind_a_held_gate :: proc(t: ^testing.T) {
 	}
 	rows := []Row{{1, 0, 1000, .Cancelled}, {0, 1, 1000, .Cancelled}, {0, 0, 100_000, .Timeout}}
 	for row in rows {
-		g: Gate
-		rig_reset(&g)
+		g := fresh_gate()
+		rig_reset()
+		testing.expect_value(t, sync.atomic_load(&g.holder), u64(0))
+		testing.expect_value(t, sync.atomic_load(&g.last), u64(0))
 		f := side_new(2)
 		sync.atomic_store(&f.cancel, row.cancel)
 		sync.atomic_store(&f.revoke, row.revoke)
 		f.now = row.now
-		turn(&g, &f)
+		turn(g, &f)
 		testing.expect_value(t, f.fail.err, row.want)
 		testing.expect_value(t, sync.atomic_load(&f.opens), u32(0))
 		testing.expect_value(t, sync.atomic_load(&g.holder), u64(0)) // a free gate stays free
-		testing.expect(t, gate_try(&g, 99))
-		rig_reset(&g)
+		last := sync.atomic_load(&g.last)
+		testing.expect(t, gate_try(g, 99))
+		rig_reset()
+		testing.expect_value(t, sync.atomic_load(&g.holder), u64(99))
+		testing.expect_value(t, sync.atomic_load(&g.last), last)
 		s := side_new(1)
 		sync.atomic_store(&s.cancel, row.cancel)
 		sync.atomic_store(&s.revoke, row.revoke)
 		s.now = row.now
-		turn(&g, &s)
+		turn(g, &s)
 		testing.expect_value(t, s.fail.err, row.want)
 		testing.expect_value(t, s.fail.phase, http.Phase.Dial)
 		testing.expect_value(t, sync.atomic_load(&s.opens), u32(0))
@@ -651,11 +667,11 @@ only_the_holder_releases_the_gate :: proc(t: ^testing.T) {
 
 @(test)
 a_deadline_past_the_signed_range_is_refused_before_open :: proc(t: ^testing.T) {
-	g: Gate
-	rig_reset(&g)
+	g := fresh_gate()
+	rig_reset()
 	s := side_new(1)
 	s.deadline = u64(max(i64)) + 1
-	turn(&g, &s)
+	turn(g, &s)
 	testing.expect_value(t, s.fail.err, http.Error.Policy_Denied)
 	testing.expect_value(t, sync.atomic_load(&s.opens), u32(0))
 }
@@ -806,7 +822,7 @@ replay_witnesses :: proc(t: ^testing.T) {
 		if !testing.expect(t, parse_err == .None, path) { continue }
 		states := value.(json.Object)["states"].(json.Array)
 		testing.expect(t, len(states) > 1, path)
-		g: Gate
+		g := fresh_gate()
 		for state, i in states {
 			step, known := gate_step_decode(state)
 			if !testing.expectf(t, known, "%s step %d: an unknown state", name, i) {break}
@@ -826,25 +842,25 @@ replay_witnesses :: proc(t: ^testing.T) {
 					case .Revoke:   sync.atomic_store(&s.revoke, u32(1))
 					case .Deadline: s.now = s.deadline
 					}
-					rig_reset(&g)
-					waited, w := gate_wait(&g, control_of(&s))
+					rig_reset()
+					waited, w := gate_wait(g, control_of(&s))
 					testing.expectf(t, waited == 0 && w == STOPPED_AS[source], "%s step %d %v: %d %v", name, i, source, waited, w)
-					turn(&g, &s)
+					turn(g, &s)
 					testing.expectf(t, sync.atomic_load(&s.opens) == 0, "%s step %d %v: a stopped turn opened", name, i, source)
 				}
 				got = false
 			case .Try:
-				got = gate_try(&g, step.id)
+				got = gate_try(g, step.id)
 				tries += 1
 				refused += int(!step.won)
 			case .Release:
-				got = gate_release(&g, step.id)
+				got = gate_release(g, step.id)
 				released += int(step.won)
 				foreign_release += int(!step.won)
 			}
 			where_ := fmt.tprintf("%s step %d", name, i)
 			testing.expectf(t, got == step.won, "%s: %v %d gave %v", where_, step.kind, step.id, got)
-			testing.expectf(t, gate_agrees(&g, step), "%s: holder %d want %d", where_, sync.atomic_load(&g.holder), step.holder)
+			testing.expectf(t, gate_agrees(g, step), "%s: holder %d want %d", where_, sync.atomic_load(&g.holder), step.holder)
 		}
 	}
 	// The witnesses must have exercised every outcome.

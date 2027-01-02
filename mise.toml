@@ -4165,7 +4165,7 @@ if grep -Eq '\b(sorry|admit|axiom|native_decide|unsafe|partial)\b' odin/runhost/
 fi
 RAVEN_LEAN_SRC="$PWD" python -B scripts/migration/formal.py .raven/raven lean prove odin/runhost/proofs/CatalogDurable.lean
 echo "CatalogDurable.lean proved"
-# Exact native tests. A name list must match the declared tests of its files and the runner must finish exactly that many.
+# Exact native tests. The direct files define the selection and the minimum protects required coverage.
 exact() {
   dir=$1
   pkg=$2
@@ -4173,34 +4173,44 @@ exact() {
   mode=$4
   prefix=$5
   files=$6
-  names=$7
+  minimum=$7
   shift 7
-  want=$(printf '%s\n' "$names" | tr ',' '\n' | wc -l | tr -d ' ')
-  declared=$(cat $files | grep -c '^@(test)')
-  if [ "$want" != "$declared" ]; then
-    echo "failed: $tag lists $want tests but $files declare $declared" >&2
+  qualified=$(python -B tests/catalog_durable_native.py selection "$prefix" "$minimum" $files) || {
+    status=$?
+    echo "failed: $tag ($mode) selecting tests from $files" >&2
+    exit "$status"
+  }
+  log="$work/catalog-durable-$tag-$mode.log"
+  if (cd "$dir" && odin test "$pkg" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$qualified" -define:ODIN_TEST_LOG_STATE_CHANGES=true "$@" -out:"$work/catalog-durable-$tag-$mode") > "$log" 2>&1; then
+    status=0
+  else
+    status=$?
+  fi
+  if python -B tests/catalog_durable_native.py verdict "$qualified" "$status" "$log"; then
+    tail -n 3 "$log"
+  else
+    cat "$log" || :
+    echo "failed: $tag ($mode), Odin exit $status, complete log $log" >&2
+    if [ "$status" -ne 0 ]; then
+      exit "$status"
+    fi
     exit 1
   fi
-  qualified=$(printf '%s' "$names" | tr ',' '\n' | sed "s/^/$prefix./" | paste -sd, -)
-  log="$work/catalog-durable-$tag-$mode.log"
-  (cd "$dir" && odin test "$pkg" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$qualified" "$@" -out:"$work/catalog-durable-$tag-$mode") > "$log" 2>&1 || { cat "$log"; echo "failed: $tag, complete log $log"; exit 1; }
-  tail -n 3 "$log"
-  grep -Eq "Finished $want tests" "$log" || { echo "failed: $tag did not finish $want tests, complete log $log" >&2; exit 1; }
 }
-catalog_names=durable_selection_copies_bytes_and_releases_once,durable_selection_requires_read_and_source,durable_selection_refuses_stale_missing_and_tombstoned_heads,durable_selection_detects_late_update_and_tombstone,durable_selection_checks_inputs_and_frees_on_refusal,durable_checked_release_says_what_became_of_the_owner,durable_publishable_refuses_a_claimed_head
-runhost_names=catalog_snapshot_round_trips_and_requires_exact_eof,catalog_snapshot_rejects_invalid_coordinates,catalog_magics_are_distinct_and_unknown_to_older_readers,catalog_policy_binds_every_coordinate,catalog_token_is_canonical,catalog_parse_accepts_only_the_designed_forms,catalog_typed_requests_are_checked,catalog_create_releases_before_receipt_and_reopens_without_catalog,catalog_refusals_release_exactly_once,catalog_adapter_mismatch_is_refused_and_released,catalog_release_failure_keeps_commit_and_refuses_launch,catalog_inputs_bind_the_run_and_must_be_resupplied,catalog_start_frees_every_allocation_and_releases,catalog_edges_wrong_grants_refuse_before_any_staging,catalog_edges_resume_grants_must_match_exactly_without_catalog,catalog_edges_selected_run_ignores_later_source_changes_and_denial,catalog_edges_tampered_derived_state_is_refused_then_restored,catalog_edges_real_store_start_frees_every_allocation_and_releases,native_catalog_requires_an_adapter_and_stays_local
-cmd_names=catalog_run_status_keeps_distinct_classes,catalog_run_nested_uses_whole_components,catalog_run_callbacks_release_once_and_borrow_exact_bytes,catalog_run_begin_refusals_leave_nothing_held,catalog_run_roots_apart_rejects_aliases_and_nesting,catalog_edges_only_read_with_source_reaches_the_owner,catalog_edges_adapter_cycles_hold_exactly_one_owner,catalog_edges_selected_copy_survives_update_and_historical_delete,catalog_edges_issue_frees_every_allocation_on_every_exit,catalog_durable_issue_releases_exactly_once_on_every_exit,catalog_durable_issue_refuses_before_issue
+catalog_minimum=durable_selection_copies_bytes_and_releases_once,durable_selection_requires_read_and_source,durable_selection_refuses_stale_missing_and_tombstoned_heads,durable_selection_detects_late_update_and_tombstone,durable_selection_checks_inputs_and_frees_on_refusal,durable_checked_release_says_what_became_of_the_owner,durable_publishable_refuses_a_claimed_head
+runhost_minimum=catalog_snapshot_round_trips_and_requires_exact_eof,catalog_snapshot_rejects_invalid_coordinates,catalog_magics_are_distinct_and_unknown_to_older_readers,catalog_policy_binds_every_coordinate,catalog_token_is_canonical,catalog_parse_accepts_only_the_designed_forms,catalog_typed_requests_are_checked,catalog_create_releases_before_receipt_and_reopens_without_catalog,catalog_refusals_release_exactly_once,catalog_adapter_mismatch_is_refused_and_released,catalog_release_failure_keeps_commit_and_refuses_launch,catalog_inputs_bind_the_run_and_must_be_resupplied,catalog_start_frees_every_allocation_and_releases,catalog_edges_wrong_grants_refuse_before_any_staging,catalog_edges_resume_grants_must_match_exactly_without_catalog,catalog_edges_selected_run_ignores_later_source_changes_and_denial,catalog_edges_tampered_derived_state_is_refused_then_restored,catalog_edges_real_store_start_frees_every_allocation_and_releases,native_catalog_requires_an_adapter_and_stays_local,native_service_catalog_dispatch_and_terminal_resume_use_the_original_grant,gmail_digest_cli_resume_rejects_malformed_grants
+cmd_minimum=catalog_run_status_keeps_distinct_classes,catalog_run_nested_uses_whole_components,catalog_run_callbacks_release_once_and_borrow_exact_bytes,catalog_run_begin_refusals_leave_nothing_held,catalog_run_roots_apart_rejects_aliases_and_nesting,catalog_edges_only_read_with_source_reaches_the_owner,catalog_edges_adapter_cycles_hold_exactly_one_owner,catalog_edges_selected_copy_survives_update_and_historical_delete,catalog_edges_issue_frees_every_allocation_on_every_exit,catalog_durable_issue_releases_exactly_once_on_every_exit,catalog_durable_issue_refuses_before_issue
 catalog_files=odin/catalog/durable_darwin_test.odin
 runhost_files="odin/runhost/catalog_binding_test.odin odin/runhost/catalog_edges_darwin_test.odin odin/runhost/catalog_host_darwin_test.odin"
 cmd_files="odin/cmd/noko/catalog_edges_darwin_test.odin odin/cmd/noko/catalog_run_darwin_test.odin odin/cmd/noko/catalog_selection_darwin_test.odin"
 root=$(pwd -P)
 for mode in $check_modes; do
-  exact "$root" odin/catalog catalog "$mode" catalog "$catalog_files" "$catalog_names" -custom-attribute:raven_checked,raven_wrap
+  exact "$root" odin/catalog catalog "$mode" catalog "$catalog_files" "$catalog_minimum" -custom-attribute:raven_checked,raven_wrap
   # The runhost tests run from a private fixture with an empty .raven.
   fixture=$(mktemp -d "$work/catalog-durable-fixture.XXXXXXXX")
   mkdir "$fixture/.raven"
-  ( cd "$root" && exact "$fixture" "$package" runhost "$mode" runhost "$runhost_files" "$runhost_names" )
-  exact "$root" odin/cmd/noko cmd "$mode" main "$cmd_files" "$cmd_names" -vet-packages:main,operator,runhost,runstore,runstate -custom-attribute:raven_checked,raven_wrap
+  ( cd "$root" && exact "$fixture" "$package" runhost "$mode" runhost "$runhost_files" "$runhost_minimum" )
+  exact "$root" odin/cmd/noko cmd "$mode" main "$cmd_files" "$cmd_minimum" -vet-packages:main,operator,runhost,runstore,runstate -custom-attribute:raven_checked,raven_wrap
 done
 # Quint model, seeded witnesses, production replay and mutants in a new private directory.
 python -I -B tests/catalog_durable/model_check.py "$(command -v quint)" "$(mktemp -d "$work/catalog-durable-itf.XXXXXXXX")"
