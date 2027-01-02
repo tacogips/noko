@@ -40,6 +40,24 @@ room :: proc(image: ^Image, ids: u64, entries := 0) -> bool {
 	return ids <= max(u64) - image.last_id && entries <= MAX_RECORDS - image.entry_count
 }
 
+// Unresolved occurrences reserve their remaining journal rows across all
+// subjects. A claim or dispatch spends one of those rows and releases one.
+@(private)
+has_capacity :: proc(image: ^Image, cost: int) -> bool {
+	if image.entry_count < 0 || image.entry_count > MAX_RECORDS ||
+	   image.occurrence_count < 0 || image.occurrence_count > MAX_OCCURRENCES {return false}
+	remaining := MAX_RECORDS - image.entry_count
+	debt := 0
+	for &item in image.occurrences[:image.occurrence_count] {
+		#partial switch item.stage {
+		case .Queued: debt += 3
+		case .Claimed: debt += 2
+		case .Dispatched: debt += 1
+		}
+	}
+	return debt <= remaining && cost <= remaining - debt
+}
+
 @(private)
 issue :: proc(image: ^Image) -> u64 {
 	image.last_id += 1
@@ -88,6 +106,7 @@ admit :: proc(image: ^Image, live: Authority, item: Occurrence, skip := Outcome.
 	if image.occurrence_count == MAX_OCCURRENCES || !room(image, 3, 2) {
 		return {.Exhausted, 0, false}
 	}
+	if !has_capacity(image, 5 if skip == .None else 2) {return {.Exhausted, 0, false}}
 	new := &image.occurrences[image.occurrence_count]
 	new^ = item
 	new.id = issue(image)
@@ -113,6 +132,7 @@ claim :: proc(image: ^Image, live: Authority, id: u64) -> Result {
 			return {.Busy, 0, false}
 		}
 	}
+	if !has_capacity(image, 0) {return {.Exhausted, 0, false}}
 	item.attempt = image.last_id + 1
 	record_stage(image, item, .Claimed, .None)
 	return {.None, item.attempt, true}
@@ -298,6 +318,7 @@ offer_mark :: proc(image: ^Image, subject: Subject, id, attempt: u64, opening: b
 	if item.stage != .Claimed || item.attempt != attempt || item.offer_started == opening {
 		return {.Conflict, 0, false}
 	}
+	if opening && !has_capacity(image, 0) {return {.Exhausted, 0, false}}
 	item.offer_started = opening
 	return {.None, id, true}
 }
