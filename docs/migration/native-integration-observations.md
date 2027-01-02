@@ -2348,3 +2348,44 @@ a lost historical native log. See the overlap counterexample and the results
 ledger at e54242c12 for the distinction between 58,013 complete comparisons,
 56 failures and 2,931 unexecuted rows. The discrepancy remains open.
 The integration test and acceptance are pending.
+
+## Integration of the published Noko build rules and Raven main
+
+The integration candidate at 1821e1633 contains Noko migration/odin
+742702113, Raven main 9c689bf12 and the published odin-pdf 23e509034.
+It incorporates both previous integration tips 233b74357 and 553af1f15.
+The Miko pin stays at 0dfe69603. No private PDF lifecycle or Miko change
+is part of this checkpoint. The previous control and its evidence remain
+available for comparisons. Moving the integration reference records source
+progress only and does not decide any outstanding proof.
+
+In the main local checkout, the ordinary Raven bootstrap took 3.07 seconds.
+A warm validation with building disabled checked the receipt for 210 inputs
+in 149.4 ms. Neither executable nor the receipt changed during that check.
+Both installed copies had SHA-256
+31d7b50b243aaaaad68d0ea418e2b5726499a228a3836c294976ad69d14c73ed.
+The existing output path stayed in place and the configured shared Veil
+reported ready. See ucboot476 and ucwarm480.
+
+The 172 formal harness tests at c03596fc2 passed. These exercise the
+evidence reader and writer and grant no new proof verdict. After the
+Origin test change at 64a699df4, all 52 Origin tests passed and its
+one mode finding cleared in the file scan. The first sparse checkout
+lacked the parallel test helper. Restoring that input allowed discovery.
+See ucft450, ucom488, ucom489 and ucsrc497.
+
+The browser baseline matches 3,395 inputs, twelve retained compiler
+exports and two updated exports for the CLI. Eight browser checks and
+eight frozen listing tests passed. The built CLI matched five retained
+responses and the eight social service families. The adoption check
+covered 58 archive imports, nine lock entries and four refusal controls.
+Its 13 tests passed. The safety check found no issues in 4,084 files
+and passed six Python and seven Odin tests. See ucac443, ucbt449, ucps463,
+ucpt464, uccli445, ucfrozen472, ucvend471 and ucsafety478.
+
+The initial tree scan reported 72 mode findings. The other findings
+involve Desk, Task, Watch and desktop image. Their mode
+repairs, replay admission and a complete scan are pending. Package
+boundaries including the Wrike reader, native observations, old and new
+formal verdict comparisons, offline acceptance and the final integrated
+test also remain open. Release approval remains pending.
