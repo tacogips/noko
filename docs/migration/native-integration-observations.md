@@ -2470,3 +2470,61 @@ both close boundaries.
 Package boundaries, the complete Topics, shell and instance gates,
 downstream acceptance, formal verdicts, production replays, fault controls
 and the final integrated run remain open.
+
+## Native staging through `752c14ce6` on 2027-01-02
+
+These four staging checkpoints retain the revisions that supplied each
+observation.
+
+- At `993cbec53`, search checks the staged head's identity and bytes after
+  the last callback and before rename. With the `155646bd6` writer, two
+  edits and an identical replacement escaped detection in one test (exit 1,
+  `idxold571.log`). At `d3ea4719b` all three were refused. Eight index, 48
+  searchcli and 36 knowledgecli tests passed (`idxunit571.log`,
+  `idxusers572.log`).
+- The same checkpoint includes `768f2b687`. PDF help grew from 9 to 20
+  verbs. Attachment and image extraction require an existing private
+  absolute directory, split creates a directory and other writers create a
+  file. Six source checks, 9 guide tests, 102 PDF tests and 5 CLI routing
+  tests passed (`pdfsrc566.log`, `pdfunit566.log`, `pdfdispatch566.log`).
+  Executable help covered 349 checks across commands and 23 controls ran
+  separately (`cli568.log`, `pdfcontrols569.log`).
+- At `858d6812e`, Settings applies the same Connections guard on draw and
+  click. The `f4b4eaa6b` journey exposed entry during a queued Dark write on
+  `155646bd6` (exit 1, `setold573.log`). The run on `f4b4eaa6b` timed out
+  waiting for a phase (exit 1, `setjourney573.log`). Its cause remains
+  unknown. With diagnostics added and waits unchanged at `7dabb414b`, the
+  isolated journey passed once, alongside 23 ordinary Settings and 6 app
+  tests (`setjourney581.log`, `setunit581.log`).
+- In the cache fixture, `155646bd6` and `5d903c78c` read 7 where the DELETE
+  database held 9. Two directory checks also used populated link counts
+  after cleanup (`cachecompare589.log`). The repair checks ownership before
+  cleanup and refuses a nonempty WAL beside a non-WAL header after private
+  inspection and before live writes. At `c5851065f`, fault cases preserved
+  the files and separate readbacks recovered 9 and 7. The ordinary consumer,
+  31 importer tests and cache CLI passed (`cachecli607.log`,
+  `cacheusers609.log`).
+- At `62fc103f6`, the offline desktop image reader covers both historical
+  command vectors and their five and ten diagnostic lines. At `8dac656ed`,
+  retained bytes matched and 460 dependency records joined to 411 loads
+  (`deskraw609a.log`). After synthetic child harness and truncation
+  assertion repairs, `fcad77168` covered the same 197 Python tests under
+  each policy, including 61 link tests. Default ran 75 and reused 122.
+  Release policy ran all 197 afresh (`desk612off.log`, `desk613on.log`).
+  Capture, image admission and native delivery remain open.
+- At `752c14ce6`, account Status allocates and wipes 4 KiB of scratch. Six
+  other routes retain 16 MiB. The `993cbec53` control requested 16 MiB (exit
+  1, `memold614.log`). At `2a4ca8607`, 34 webhost, 33 webcli, 35 Flows and
+  23 earlier Settings tests passed. Four of 39 selected web command tests
+  failed during fixture setup in an empty working directory (exit 1,
+  `memtest614.log`).
+- With private fixture directories at `a95cf52c2`, all 39 passed, including
+  the four repeated cases. Ten ran again with faults enabled. Four invalid
+  parents gave the expected exit 1. Concurrent cleanup preserved sibling
+  files (`web630ord.log`, `web630fault.log`). Browser comparison covered
+  selected pins only (`membrowser615.log`). The joined CLI type check exited
+  0 (`ck640.log`).
+
+Remaining CLI fixtures, browser inventory and launch, package boundaries,
+offline acceptance and final integration remain open. Raven work is on hold,
+including proof and model comparisons and production replays.
