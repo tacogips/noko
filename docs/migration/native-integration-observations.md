@@ -2274,3 +2274,13 @@ These were synthetic observations. The real collector still refuses to
 launch. Before capture, check files below home and tmp, bound alias
 expansion and finish the reviewed trace reader and object correspondence.
 Image admission, delivery and final integration remain open.
+
+## Desktop image lookup and dependency reader
+
+The private home and temporary directory inventories and the 32-hop
+limit at 330d03841 passed 161 tests in each policy. At 3b3d07421 the
+focused collector tests passed 33 cases per policy. They include each
+proper prefix and each byte position of the retained 55,997-byte
+dependency stream. This result applies only to the reviewed sample.
+The load and command readers, integrated comparison and real capture
+remain outstanding. The collector still refuses to launch.
