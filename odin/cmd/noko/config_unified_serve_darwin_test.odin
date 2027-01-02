@@ -243,9 +243,9 @@ config_unified_refusals_keep_the_adopted_image_and_wire_codes :: proc(t: ^testin
 		body, outcome, ran = unified_run(t, &store, refusal.field, document)
 		if !ran { return }
 		testing.expectf(t, outcome != .Data && strings.contains(body, refusal.code), "case %d: %s", i, body)
-		current, read := unified_image(t, &store)
-		if !read { return }
-		testing.expectf(t, current == image, "case %d changed the image", i)
+		refused_image, image_read := unified_image(t, &store)
+		if !image_read { return }
+		testing.expectf(t, refused_image == image, "case %d changed the image", i)
 	}
 
 	// The grant names one directory and the request names another.
@@ -268,9 +268,9 @@ config_unified_refusals_keep_the_adopted_image_and_wire_codes :: proc(t: ^testin
 		_, outcome, ran = unified_run(t, &store, create, document)
 		if !ran { return }
 		testing.expectf(t, outcome != .Data, "document %d", i)
-		current, read := unified_image(t, &store)
-		if !read { return }
-		testing.expectf(t, current == image, "document %d changed the image", i)
+		refused_image, image_read := unified_image(t, &store)
+		if !image_read { return }
+		testing.expectf(t, refused_image == image, "document %d changed the image", i)
 	}
 
 	// At the Int maximum a stale request reports exhaustion before the fence.

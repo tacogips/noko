@@ -80,7 +80,8 @@ config_fixture_read :: proc(t: ^testing.T, path: cstring, buf: []u8) -> (int, bo
 	{
 		defer { closed = testing.expect(t, posix.close(fd) == .OK, "cannot close configuration fixture file") }
 		for used < len(buf) {
-			n := posix.read(fd, raw_data(buf[used:]), uint(len(buf) - used))
+			remaining := len(buf) - used
+			n := posix.read(fd, raw_data(buf[used:]), uint(remaining))
 			if n < 0 && posix.errno() == .EINTR { continue }
 			if !testing.expect(t, n >= 0, "cannot read configuration fixture file") { return 0, false }
 			if n == 0 { break }
@@ -116,12 +117,13 @@ config_replace :: proc(t: ^testing.T, store: ^Config_Store, text: string) -> boo
 	closed := false
 	{
 		defer { closed = testing.expect(t, posix.close(fd) == .OK, "cannot close replacement settings") }
-		mode_err := posix.fchmod(fd, mode)
-		for mode_err == .EINTR { mode_err = posix.fchmod(fd, mode) }
-		if !testing.expect(t, mode_err == .OK, "cannot set replacement settings mode") { return false }
+		mode_result := posix.fchmod(fd, mode)
+		for mode_result != .OK && posix.errno() == .EINTR { mode_result = posix.fchmod(fd, mode) }
+		if !testing.expect(t, mode_result == .OK, "cannot set replacement settings mode") { return false }
 		used := 0
 		for used < len(text) {
-			n := posix.write(fd, raw_data(text[used:]), uint(len(text) - used))
+			remaining := len(text) - used
+			n := posix.write(fd, raw_data(text[used:]), uint(remaining))
 			if n < 0 && posix.errno() == .EINTR { continue }
 			if !testing.expect(t, n > 0, "cannot write replacement settings") { return false }
 			used += int(n)
@@ -402,14 +404,14 @@ config_owner_refusals_are_redacted_and_keep_bytes :: proc(t: ^testing.T) {
 	for grant in ([]cg.Grant{.Read, .Update_Appearance}) {
 		server: Config_Server
 		if !config_request_server(t, &server, &store, grant) { return }
-		reply, o, ran := config_run_document(t, &server, CONFIG_READ_DOC if grant == .Read else CONFIG_WRITE_DOC)
-		if !ran { return }
+		reply, o, invalid_ran := config_run_document(t, &server, CONFIG_READ_DOC if grant == .Read else CONFIG_WRITE_DOC)
+		if !invalid_ran { return }
 		testing.expect_value(t, o, gql.Outcome.Failed)
 		testing.expect(t, strings.contains(reply, `"data":null`) && !strings.contains(reply, root) && !strings.contains(reply, "garbage"), reply)
 		testing.expect_value(t, server.reason, lc.Reason.Invalid)
-		settings, read := config_settings(t, &store)
-		if !read { return }
-		testing.expect_value(t, settings, "garbage\n")
+		invalid_settings, invalid_read := config_settings(t, &store)
+		if !invalid_read { return }
+		testing.expect_value(t, invalid_settings, "garbage\n")
 	}
 
 	if !config_replace(t, &store, CONFIG_INITIAL) { return }
@@ -425,8 +427,8 @@ config_owner_refusals_are_redacted_and_keep_bytes :: proc(t: ^testing.T) {
 		for locked != 0 && posix.errno() == .EINTR { locked = config_test_flock(i32(held), 2 | 4) }
 		if !testing.expect(t, locked == 0, "cannot acquire fixture flock") { return }
 		if !config_request_server(t, &busy, &store, .Update_Appearance) { return }
-		reply, _, ran := config_run_document(t, &busy, CONFIG_WRITE_DOC)
-		if !ran { return }
+		reply, _, busy_ran := config_run_document(t, &busy, CONFIG_WRITE_DOC)
+		if !busy_ran { return }
 		text = reply
 	}
 	testing.expect_value(t, text, CONFIG_FAILURE_BODY)
