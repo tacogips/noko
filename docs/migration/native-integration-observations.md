@@ -2284,3 +2284,67 @@ proper prefix and each byte position of the retained 55,997-byte
 dependency stream. This result applies only to the reviewed sample.
 The load and command readers, integrated comparison and real capture
 remain outstanding. The collector still refuses to launch.
+
+## Staged Raven update at 4d3902b17
+
+The separate integration branch holds the reviewed pin for Raven
+9c689bf12b316b184138447ec91661d797d20ef4 on main. The active migration
+branch remains on the control version during the comparison. The local
+Quint 0.35.1 installation used for this candidate reported ready, with
+the existing installation and configuration left in place. Both paths
+to the candidate Raven executable had SHA-256
+891c581a2774a74fd99aaceb7cfaf5e8fb9f61b47f8323815515274e6269b76c.
+
+At 71293b6c3, the compiler export matched 216 embedded inputs including
+six entries supplied through directories. The 143 formal harness tests,
+23 Inbox checks and five native completion prerequisites (81 tests)
+passed. The configured repository inventory still failed. Five other
+bootstrap checks passed. The list reported 1,154 parts and four unresolved
+entries, for saved Desk handoff, ordinary desktop image, Task and Watch.
+They need working owners before registration. The listing confers no
+model or replay credit.
+
+The two-file update at 4d3902b17 reverses to the reviewed browser baseline.
+We checked all 3,395 file identities and all 14 retained compiler exports
+against the candidate on both Darwin architectures. The changed gitlink
+and two Python source records leave the exported source graphs unchanged.
+All eight browser gate unit tests passed. Actual linked launch, formal
+verdict comparisons, independent helper observations, replay ownership,
+safety, package checks and the final integrated suite remain open.
+
+Coordinator records include estage290, expc291, etrtest288, epct291,
+eboot292, breag290, breac294 and bret295. The manifest comparison record
+has SHA-256 db0719ab12745191613d1a3c5b04dc0870583e05792754f4661f83b618c14334.
+The pre-existing timeouts and interrupted searches stay recorded.
+
+### Saved replays and observation readers on the Raven candidate
+
+The Desk preflight ran nine native processes on the candidate. Eight
+returned success. The serial ceiling example returned the expected exit
+code 1 at step 1 on `offer.publish.requested_serial`. This covers the saved
+handoff cases only. The archive inventory covers 214 traces and 2,569 rows.
+It gives no result for an unexecuted row.
+
+The Task preflight validates emission before replay. The Watch inventory
+includes 161 directed cases with 19 Take cases. The two native observation
+readers validate identity and content separately. Unit tests passed for
+Desk (28), Task (26), Watch (14) and the readers (13 and 8). The first Task
+fixture run failed on generated indentation. The replacement fixture passed.
+The integrated files match the individually reviewed trees in full.
+
+The coordinator retained edut302, eds303, etpt305, etpt306, ewut301,
+ehtest290, ehct292 and ej307. All four unresolved routes remain open.
+These results do not certify overlap replay, private transport, live
+helpers, release behavior, formal equivalence or final integration.
+
+## Desk overlap preflight on the Raven integration branch
+
+The witness runner at 59a893784 passed 36 local tests. Its seven process
+observations retain the expected Reserve versus Stale differences at steps 3
+and 12 and the successful predecessors. The extended runner at 4a6c070c0
+passed 43 tests. Both recovered 61-row generations stop at step 12 with the
+same difference on this branch. The current evidence does not reconstruct
+a lost historical native log. See the overlap counterexample and the results
+ledger at e54242c12 for the distinction between 58,013 complete comparisons,
+56 failures and 2,931 unexecuted rows. The discrepancy remains open.
+The integration test and acceptance are pending.

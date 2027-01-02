@@ -14,7 +14,7 @@ stages (--stage) exits 3, and only a complete green run exits 0.
 Policy
   * Never invokes `mise run test` and never changes mise.toml, workflows or
     dependencies. The coordinator owns full-suite integration.
-  * Uses the pinned .raven/raven and a standalone Mach-O Quint 0.35.0 selected
+  * Uses the pinned .raven/raven and a standalone Mach-O Quint 0.35.1 selected
     ahead of any Node shim (--backend rust). No npm, no Node.
   * Offline: only the scripted fixture claude, no provider, token or user data.
   * Scratch: logs, traces and binaries under .raven/noko-flowrun/check.XXXX.
@@ -140,7 +140,7 @@ class Check:
             self.fail("approved", "design-review.md must start with APPROVED")
 
     def find_quint(self):
-        """A standalone Mach-O quint 0.35.0 ahead of any Node shim."""
+        """A standalone Mach-O quint 0.35.1 ahead of any Node shim."""
         magics = {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}
         for entry in self.env.get("PATH", "").split(os.pathsep):
             path = Path(entry) / "quint"
@@ -158,14 +158,14 @@ class Check:
                 out = subprocess.run([str(real), "--version"], capture_output=True, text=True, timeout=60).stdout
             except (OSError, subprocess.TimeoutExpired):
                 continue
-            if "0.35.0" in out:
+            if "0.35.1" in out:
                 return real
         return None
 
     def stage_tools(self):
         self.quint = self.find_quint()
         if self.quint is None:
-            self.fail("tools", "no standalone Mach-O quint 0.35.0 on PATH (tools missing is a failure)")
+            self.fail("tools", "no standalone Mach-O quint 0.35.1 on PATH (tools missing is a failure)")
             return
         self.env["PATH"] = str(self.quint.parent) + os.pathsep + self.env.get("PATH", "")
         self.ok("tools", f"quint {self.quint}")

@@ -135,14 +135,14 @@ class Check:
                                      text=True, timeout=60, env=self.env).stdout
             except (OSError, subprocess.TimeoutExpired):
                 continue
-            if "0.35.0" in out:
+            if "0.35.1" in out:
                 return path.resolve()
         return None
 
     def stage_tools(self):
         self.quint = self.find_quint()
         if self.quint is None:
-            self.note("tools", "no standalone Mach-O quint 0.35.0 on PATH (missing tool is a failure)", False)
+            self.note("tools", "no standalone Mach-O quint 0.35.1 on PATH (missing tool is a failure)", False)
             return
         self.env["PATH"] = str(self.quint.parent) + os.pathsep + self.env.get("PATH", "")
         self.note("tools", f"quint {self.quint}")

@@ -6,6 +6,7 @@ from proof_dispatch import Producer, TraceSet
 
 
 RAVEN_PIN = "9fb5bc05a5e8e5299daec843e15e59b1f72c0258"
+CURRENT_RAVEN_PIN: str = "9c689bf12b316b184138447ec91661d797d20ef4"
 FILE_COUNT = 211
 ROW_COUNT = 12_394
 SIM_COUNT = 100

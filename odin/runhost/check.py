@@ -77,7 +77,7 @@ def note(stage_name, ok, what):
 
 
 def find_quint():
-    """A standalone Mach-O quint 0.35.0 ahead of any Node shim."""
+    """A standalone Mach-O quint 0.35.1 ahead of any Node shim."""
     magics = {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}
     for entry in ENV.get("PATH", "").split(os.pathsep):
         path = Path(entry) / "quint"
@@ -96,7 +96,7 @@ def find_quint():
                                  text=True, timeout=60).stdout
         except (OSError, subprocess.TimeoutExpired):
             continue
-        if "0.35.0" in out:
+        if "0.35.1" in out:
             return real
     return None
 
@@ -104,7 +104,7 @@ def find_quint():
 def stage_tools():
     quint = find_quint()
     if quint is None:
-        return note("tools", False, "no standalone Mach-O quint 0.35.0 on PATH")
+        return note("tools", False, "no standalone Mach-O quint 0.35.1 on PATH")
     ENV["PATH"] = str(quint.parent) + os.pathsep + ENV.get("PATH", "")
     state["quint"] = quint
     ok = note("tools", True, f"quint {quint}")

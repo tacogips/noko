@@ -3,6 +3,7 @@ from contextlib import chdir, nullcontext, redirect_stderr, redirect_stdout
 import io
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -46,6 +47,7 @@ class NativeOriginTests(unittest.TestCase):
         self.enterContext(patch.object(formal, "budget", return_value=nullcontext()))
         self.enterContext(patch.object(formal, "run", side_effect=self.run_recording))
         self.enterContext(patch.object(formal_group, "show"))
+        self.enterContext(patch.object(subprocess, "Popen", side_effect=AssertionError("unexpected subprocess")))
 
     def save_config(self):
         (self.root / "raven.json").write_text(json.dumps(self.config))
@@ -254,6 +256,193 @@ class NativeOriginTests(unittest.TestCase):
         self.assertEqual(before[self.model], after[self.model])
         for label in (labels[0], *labels[2:]):
             self.assertNotEqual(before[label][0], after[label][0])
+
+
+    def shared_listing(self, paths, labels, hits, producer, shared):
+        self.listing(paths, labels, hits)
+        argv, transcript, status = self.commands[-1]
+        for label in shared:
+            record = f"would reuse  {label.split(' (', 1)[0]}"
+            self.assertEqual(transcript.splitlines().count(record), 1)
+            transcript = transcript.replace(f"{record}\n", f"{record} (passed in {producer})\n", 1)
+        self.commands[-1] = argv, transcript, status
+
+    def test_sibling_publication_after_list_leaves_gap_until_separate_invocation(self):
+        labels = [self.proof, self.other, self.model]
+        producer = self.root / "second (b"
+        self.listing(["."], labels)
+        self.execution(["."], labels, [self.proof])
+        with self.assertRaisesRegex(
+            ValueError, r"Raven reused parts without executed origins: proof A\.lean; group log",
+        ):
+            self.group()
+        self.assertEqual(formal.run.call_count, 2)
+        self.assertEqual(self.commands, [])
+        project = formal_evidence.key({"project": str(self.root)})
+        scope = formal_evidence.key({"project": project, "paths": ["."]})
+        gaps = self.store / f"group-gaps-{scope}.json"
+        refused, = self.rows()
+        self.assertEqual(refused["exit"], 1)
+        self.assertEqual(refused["counts"], [2, 1])
+        self.assertEqual(refused["executed"], sorted([self.other, self.model]))
+        self.assertEqual(refused["origins"], {})
+        self.assertEqual(refused["products"], [])
+        self.assertEqual(formal_evidence.read(gaps), {"keys": {self.proof: refused["parts"][self.proof]["key"]}})
+        self.assertEqual(list(self.store.glob("group-pass-*.json")), [])
+        refused_log = Path(refused["execution"]["streams"]["stdout"]["path"])
+        refused_manifest = refused_log.parent.parent / "result.json"
+        refused_bytes = refused_manifest.read_bytes()
+
+        self.shared_listing(["."], labels, [self.proof], producer, [self.proof])
+        self.shared_listing(["A.lean"], [self.proof], [self.proof], producer, [self.proof])
+        self.execution(["A.lean"], [self.proof], fresh=True)
+        self.listing(["."], labels, [self.proof])
+        self.execution(["."], labels, [self.proof])
+        self.assertEqual(self.group(), 0)
+        self.assertEqual(formal.run.call_count, 7)
+        self.assertEqual(self.commands, [])
+        _, repair, resumed = self.rows()
+        self.assertEqual(repair["paths"], ["A.lean"])
+        self.assertTrue(repair["fresh"])
+        self.assertEqual(repair["reason"], f"missing executed origin: {self.proof}")
+        self.assertEqual(repair["counts"], [1, 0])
+        self.assertEqual(repair["executed"], [self.proof])
+        self.assertEqual(repair["origins"], {})
+        self.assertEqual(resumed["paths"], ["."])
+        self.assertFalse(resumed["fresh"])
+        self.assertEqual(resumed["counts"], [2, 1])
+        self.assertEqual(resumed["executed"], sorted([self.other, self.model]))
+        index = self.store / f"group-pass-{repair['parts'][self.proof]['key']}.json"
+        repair_log = Path(repair["execution"]["streams"]["stdout"]["path"])
+        self.assertEqual(formal_evidence.read(index), {
+            "manifest": formal_evidence.describe(repair_log.parent.parent / "result.json"),
+        })
+        self.assertEqual(resumed["origins"], {self.proof: formal_evidence.read(index)["manifest"]})
+        self.assertEqual(resumed["imports"], {})
+        self.assertEqual(resumed["nonreusableReplays"], [])
+        self.assertEqual(resumed["products"], [])
+        self.assertEqual(formal_evidence.read(gaps), {"keys": {}})
+        self.assertEqual(refused_manifest.read_bytes(), refused_bytes)
+
+    def test_undecorated_hit_without_executed_origin_requires_same_plan_fresh_run(self):
+        (self.root / "B.lean").unlink()
+        (self.root / "M.qnt").unlink()
+        self.config.pop("models")
+        self.save_config()
+        labels = [self.proof]
+        self.listing(["."], labels, labels)
+        self.listing(["A.lean"], labels, labels)
+        self.execution(["."], labels, fresh=True)
+        self.assertEqual(self.group(), 0)
+        self.assertEqual(formal.run.call_count, 3)
+        self.assertEqual(self.commands, [])
+        repaired, = self.rows()
+        self.assertEqual(repaired["paths"], ["."])
+        self.assertTrue(repaired["fresh"])
+        self.assertEqual(repaired["counts"], [1, 0])
+        self.assertEqual(repaired["executed"], labels)
+        self.assertEqual(repaired["origins"], {})
+        self.assertEqual(repaired["imports"], {})
+        self.assertEqual(len(list(self.store.glob("group-pass-*.json"))), 1)
+
+    def test_decorated_model_hit_cannot_borrow_sibling_origin_or_physical_trace(self):
+        directory = TemporaryDirectory(suffix=" second (b")
+        self.addCleanup(directory.cleanup)
+        sibling = Path(directory.name).resolve()
+        sibling_store = sibling / "evidence"
+        for name in ("M.qnt", "raven.json"):
+            shutil.copyfile(self.root / name, sibling / name)
+        trace = sibling / ".raven" / "runs" / "sample_run.itf.json"
+        trace.parent.mkdir(parents=True)
+        trace.write_text('{"vars":["value"],"states":[{"value":true}]}\n')
+        with (patch.multiple(self, root=sibling, store=sibling_store),
+              patch.object(formal, "ROOT", sibling),
+              patch.dict(os.environ, NOKO_FORMAL_CACHE=str(sibling_store))):
+            self.listing(["."], [self.model])
+            self.execution(["."], [self.model])
+            self.assertEqual(self.group(), 0)
+            foreign, = self.rows()
+        foreign_index = sibling_store / f"group-pass-{foreign['parts'][self.model]['key']}.json"
+        foreign_bytes = foreign_index.read_bytes()
+        trace_bytes = trace.read_bytes()
+
+        labels = [self.proof, self.other, self.model]
+        self.listing(["."], labels)
+        self.execution(["."], labels, [self.model])
+        with self.assertRaisesRegex(ValueError, "Raven reused parts without executed origins"):
+            self.group()
+        refused, = self.rows()
+        local_key = refused["parts"][self.model]["key"]
+        self.assertNotEqual(local_key, foreign["parts"][self.model]["key"])
+        local_index = self.store / f"group-pass-{local_key}.json"
+        self.assertFalse(local_index.exists())
+        shutil.copyfile(foreign_index, local_index)
+
+        self.shared_listing(["."], labels, [self.model], sibling, [self.model])
+        self.shared_listing(["M.qnt"], [self.model], [self.model], sibling, [self.model])
+        self.execution(["M.qnt"], [self.model], fresh=True)
+        self.listing(["."], labels, [self.model])
+        self.execution(["."], labels, [self.model])
+        self.assertEqual(self.group(), 0)
+        self.assertEqual(formal.run.call_count, 9)
+        self.assertEqual(self.commands, [])
+        _, repair, reused = self.rows()
+        self.assertEqual(repair["counts"], [1, 0])
+        self.assertEqual(repair["executed"], [self.model])
+        self.assertEqual(reused["counts"], [2, 1])
+        repair_log = Path(repair["execution"]["streams"]["stdout"]["path"])
+        local_manifest = formal_evidence.describe(repair_log.parent.parent / "result.json")
+        self.assertEqual(formal_evidence.read(local_index), {"manifest": local_manifest})
+        self.assertEqual(reused["origins"], {
+            self.model: local_manifest,
+        })
+        self.assertNotEqual(local_index.read_bytes(), foreign_bytes)
+        self.assertEqual(repair["products"], [])
+        self.assertEqual(reused["products"], [])
+        self.assertFalse((self.root / trace.relative_to(sibling)).exists())
+        self.assertEqual(trace.read_bytes(), trace_bytes)
+        self.assertEqual(foreign_index.read_bytes(), foreign_bytes)
+
+    def test_reversed_shared_prediction_uses_only_the_checked_local_origin(self):
+        labels = [self.proof, self.other, self.model]
+        self.listing(["."], labels)
+        self.execution(["."], labels)
+        self.assertEqual(self.group(), 0)
+        cold, = self.rows()
+        self.assertEqual(cold["counts"], [3, 0])
+        prior = self.store / f"group-pass-{cold['parts'][self.proof]['key']}.json"
+        local_origin = formal_evidence.read(prior)["manifest"]
+
+        self.shared_listing(["."], labels, [self.other], self.root / "second (b", [self.other])
+        self.execution(["."], labels, [self.proof])
+        self.assertEqual(self.group(), 0)
+        self.assertEqual(formal.run.call_count, 4)
+        self.assertEqual(self.commands, [])
+        _, reversed_run = self.rows()
+        self.assertEqual(reversed_run["counts"], [2, 1])
+        self.assertEqual(reversed_run["executed"], sorted([self.other, self.model]))
+        self.assertEqual(reversed_run["origins"], {self.proof: local_origin})
+        self.assertEqual(reversed_run["imports"], {})
+        self.assertEqual(reversed_run["nonreusableReplays"], [])
+
+    def test_store_failure_after_successful_verdict_refuses_without_index_or_retry(self):
+        labels = [self.proof, self.other, self.model]
+        note = f"note: cannot store passes in {self.root}/shared/{'a' * 64}/v1"
+        self.listing(["."], labels)
+        self.commands.append((["--jobs", "1", "."], self.verdict(labels) + note + "\n", 0))
+        with self.assertRaisesRegex(ValueError, r"note: cannot store passes in .+; group log") as failure:
+            self.group()
+        self.assertEqual(formal.run.call_count, 2)
+        self.assertEqual(self.commands, [])
+        self.assertEqual(list(self.store.glob("group-pass-*.json")), [])
+        refused, = self.rows()
+        self.assertEqual(refused["exit"], 1)
+        self.assertEqual(refused["execution"]["exit"], 0)
+        self.assertEqual(refused["execution"]["cleanup"], "complete")
+        log = Path(refused["execution"]["streams"]["stdout"]["path"])
+        self.assertIn(note, log.read_text().splitlines())
+        self.assertIn(note, refused["error"])
+        self.assertTrue(str(failure.exception).endswith(f"; group log {log}"))
 
 
 class DirectOriginTests(unittest.TestCase):

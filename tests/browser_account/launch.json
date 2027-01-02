@@ -18,7 +18,7 @@
     "vendor/odin-graphql": "cea88b7a442379c74cb020ecc410b7bbb278e81e",
     "vendor/odin-http-client": "c0579354d3db0e3a3a90b1030d4e0f2673722606",
     "vendor/odin-pdf": "8bc88789f522f8085695634c4a291cc46400d2a8",
-    "vendor/raven": "9fb5bc05a5e8e5299daec843e15e59b1f72c0258",
+    "vendor/raven": "9c689bf12b316b184138447ec91661d797d20ef4",
     "vendor/soko": "bdf5564c83d254c8b08849526b59288dcd7d8454"
   },
   "sources": [
@@ -274,8 +274,8 @@
     },
     {
       "path": "scripts/migration/formal_group.py",
-      "length": 67217,
-      "sha256": "2c2c93e94fdf60960571a61af54dc4f2826f6f5f8f01823faec03cf7b560fafe"
+      "length": 71565,
+      "sha256": "5a694092b3945d9eb6fd904c3874ba071eb6a042a35b305755094c7392a0e03c"
     },
     {
       "path": "scripts/migration/formal_toolhash.py",
@@ -304,8 +304,8 @@
     },
     {
       "path": "scripts/raven-setup.py",
-      "length": 20582,
-      "sha256": "4589fb9157be516185614838d048de1ff704b99ff612bc7f057ea4447a0d3252"
+      "length": 22205,
+      "sha256": "9e0bed9d319609797128b2c5b18e995f4b3de76b10dd5535bbb51718733bda74"
     },
     {
       "path": "tests/browser_account/launch.py",
@@ -546,17 +546,17 @@
     "sha256": "d04e3c5e4fba59ba41cfc94a913c278bfd0c0b21f8057cf8c1f6da4f8a7dc047",
     "length": 14840
   },
-  "ravenRevision": "9fb5bc05a5e8e5299daec843e15e59b1f72c0258",
+  "ravenRevision": "9c689bf12b316b184138447ec91661d797d20ef4",
   "toolVersions": {
     "odin": "dev-2026-12",
     "lean": "4.36.0",
-    "quint": "0.35.0"
+    "quint": "0.35.1"
   },
   "prepared": [
     "vendor/hako/lib",
     "vendor/odin-http-client/odin/tls"
   ],
-  "miseBaseline": "6a21232531b8dc649b9cd17b7df0b206d5e251aba65af0f9b82f1ec987ffe065",
+  "miseBaseline": "1b10996afe6c66d5c65864079dd78bc82a385489b391df3f2efd88c4e8d74a3f",
   "miseTask": {
     "depends": [
       "noko:raven"

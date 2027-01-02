@@ -18,7 +18,20 @@ import check_modes
 
 ROOT = Path(__file__).resolve().parents[1]
 RAVEN = Path("vendor/raven")
-INITIAL_REVISION = "9fb5bc05a5e8e5299daec843e15e59b1f72c0258"
+INITIAL_REVISION = "9c689bf12b316b184138447ec91661d797d20ef4"
+# Direct repository directories embedded by cli/reuse_identity.odin.
+EMBEDDED_DIRECTORIES = (
+    "formal", "formal/veil_testdata", "ir", "ir/args", "ir/cmd", "ir/kernel",
+    "lean-odin", "quint-odin", "reuse", "reuse/rule", "support", "tests/parity_native/spec",
+)
+EMBEDDED_ONLY = (
+    "formal/veil_testdata/README.md",
+    "formal/veil_testdata/coverage.qnt.txt",
+    "formal/veil_testdata/definedness.qnt.txt",
+    "formal/veil_testdata/reviewed.qnt.txt",
+    "formal/veil_testdata/simulated.qnt.txt",
+    "lean-odin/lean.odin",
+)
 LINKS = (Path("ir"), Path("quint-odin"), Path("lean-odin/Audit.lean"), Path("lean-odin/runtime.c"))
 OBSOLETE = (Path("lean-odin/audit_axioms.py"), Path("lean-odin/bindings.py"))
 VERIFIER_ALIASES = ("raven-lean", "raven-quint")
@@ -153,6 +166,16 @@ def digest(path):
         return hashlib.file_digest(data, "sha256").hexdigest()
 
 
+def pinned_blob(path, object_id):
+    if object_id is None or path.resolve() != path or not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError(f"unexpected Raven compiler input: {path}")
+    data = path.read_bytes()
+    header = f"blob {len(data)}\0".encode("ascii")
+    if hashlib.sha1(header + data, usedforsecurity=False).hexdigest() != object_id:
+        raise ValueError(f"Raven compiler input does not match the pinned tree: {path}")
+    return data
+
+
 def inputs(root, odin, mode):
     exact_index(root)
     check_source(root)
@@ -162,11 +185,29 @@ def inputs(root, odin, mode):
     if declared != [str(RAVEN / pattern) for pattern in upstream]:
         raise ValueError("Noko build:raven sources differ from pinned Raven")
     tracked = {}
-    for row in git(vendor, "ls-tree", "-r", INITIAL_REVISION).splitlines():
+    directories = {name: {} for name in ("cli", *EMBEDDED_DIRECTORIES)}
+    for row in git(vendor, "ls-tree", "-rt", INITIAL_REVISION).splitlines():
         metadata, name = row.split("\t", 1)
-        _, kind, object_id = metadata.split()
-        if kind == "blob":
+        git_mode, kind, object_id = metadata.split()
+        if git_mode in ("100644", "100755"):
             tracked[name] = object_id
+        parent, _, leaf = name.rpartition("/")
+        if parent in directories:
+            directories[parent][leaf] = kind
+    for name, entries in directories.items():
+        directory_path = vendor / name
+        physical(directory_path)
+        actual = {path.name: path for path in directory_path.iterdir()}
+        if actual.keys() != entries.keys():
+            raise ValueError(f"Raven embedded directory differs from pinned tree: {directory_path}")
+        for leaf, kind in entries.items():
+            info = actual[leaf].lstat()
+            valid = stat.S_ISDIR(info.st_mode) if kind == "tree" else stat.S_ISREG(info.st_mode)
+            if not valid:
+                raise ValueError(f"unexpected Raven compiler input: {actual[leaf]}")
+    # Authenticate embedded-only blobs on both build and reuse without changing the receipt.
+    for name in EMBEDDED_ONLY:
+        pinned_blob(vendor / name, tracked.get(name))
     sources = {}
     for pattern in upstream:
         matches = list(vendor.glob(pattern))
@@ -174,12 +215,7 @@ def inputs(root, odin, mode):
             raise ValueError(f"missing Raven compiler inputs: {pattern}")
         for path in matches:
             relative = str(path.relative_to(vendor))
-            if relative not in tracked or path.resolve(strict=True) != path or not path.is_file():
-                raise ValueError(f"unexpected Raven compiler input: {path}")
-            data = path.read_bytes()
-            header = f"blob {len(data)}\0".encode("ascii")
-            if hashlib.sha1(header + data, usedforsecurity=False).hexdigest() != tracked[relative]:
-                raise ValueError(f"Raven compiler input does not match the pinned tree: {path}")
+            data = pinned_blob(path, tracked.get(relative))
             sources[relative] = hashlib.sha256(data).hexdigest()
     return {"checkout": str(root), "pin": INITIAL_REVISION, "sources": dict(sorted(sources.items())),
             "odin": [str(odin), digest(odin),

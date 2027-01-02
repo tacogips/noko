@@ -1,5 +1,170 @@
 # Overlap 109 · Which Run can publish?
 
+## Decision requested from the owner
+
+**Proposed, unapproved. Historical durable correspondence remains failed
+and blocks closure.** Adopt the two existing successor rules as the
+contracts for their respective starts. Require complete native policy
+comparison under `init`, complete durable comparison under `physicalInit`,
+and retain the strict same-history store comparison under **both**.
+Record all 56 first discrepancies permanently as negative regressions.
+Keep the original universal durable claim on the ledger as contradicted.
+Only an explicit owner disposition of that exact claim and independent
+review can change its scope. Even then its result remains failure. No
+other store requirement moves with it. If universal agreement is retained,
+stop acceptance at the counterexample. Require a separately reviewed
+contract resolution before any dependent adapter work.
+
+This is the documents-only first unit from
+`review-desk-historical-transcripts.json`. The [case ledger](deskproof-overlap-results.md)
+identifies every affected row. The earlier investigation below records
+the original requirements. The five additions and three extra assertions
+described there are now in the source and remain mandatory.
+
+The distinction follows from `startHistory`, `reserve` and `runSuccessor`
+in tests/deskproof/overlap.qnt. The start fixes lockedWriter for the whole
+word. Both starts ask H, report P and predict W. Only the historical
+state uses H to append. Only a successful guarded W can publish in the
+offline store. In particular [the base design](deskproof.md) and
+[the repair](deskproof-repair.md#overlap) require refusal on a selection
+change even when P reserves. The writer in instancehost/run_darwin.odin
+checks authority before concurrent policy. Matching the ordinal alone
+cannot confer consent. The historical assertion that an eligible B
+record exists and the locked refusal of the A review are both meaningful.
+Equating their successors requires simultaneously keeping and consuming
+session 1. Preserve the model and writer unchanged.
+
+## Smallest subsequent comparison
+
+1. After decision and review, first isolate strict accounting in
+   tests/deskproof/check.py and test_check.py only. Keep the existing
+   scopes, limits, path and byte seals, build closure, separate homes,
+   process records, cleanup and exact stream checks. Obtain all products
+   and the original ordered plan and transcripts by the pins in the
+   results ledger. Validate generation and each indexed input before
+   starting. Derive the first divergent edge from the base and the
+   action sequence independently of expected verdicts and native exits.
+   At the first such edge next is still 1, no session has been appended,
+   a single freeze has captured the other selection and arg is 1.
+   Before any append only Reload can change selection. After an append
+   next never returns to 1. Thus a scan of the empty prefix suffices
+   for this prediction, checking legal actions and stopping prediction
+   at the first fresh or matching winning Run. Validate the entire
+   input separately. Require equality with every recorded triple.
+   Preserve the unfiltered invocation in its original order and run
+   every file alone even when the batch stops. Report both verdicts.
+   Reproduction alone completes no suffix.
+2. Separately review an additive test in tests/deskproof/replay/overlap/
+   only. Use the existing wire decoder, fixture mapping and production
+   decision functions. No public API, production option, new package,
+   scheduler or change to strict walk. One private test entry per sealed
+   pair, invoked separately from the strict consumer. The smallest new
+   coverage set is all 56 complete words from zero, including the 56
+   failed edges and 2,931 later rows. Retain all 944 complete strict
+   comparisons and require complete policy checks there too. Run the
+   same policy check on all 1,000 for a uniform ledger. Keep the second
+   raw 109 as a separate provenance control.
+
+Proposed package-private Odin signatures use the existing wire types.
+The coordinator binds the paths and digests externally before decoding.
+
+```odin
+Choice :: struct {op: Op, target, arg: u64, derived_next: bool}
+Coverage :: struct {policy, paired: int}
+choice_of :: proc(s: Site, input: Input) -> (choice: Choice, ok: bool)
+policy_step :: proc(s: Site, fixture: ^Store, prior: State, input: Input) -> (actual: State, ok: bool)
+compare_policy :: proc(s: Site, fixture: ^Store, historical: []State) -> (rows: int, ok: bool)
+compare_pair :: proc(s: Site, historical, physical: []State) -> (coverage: Coverage, ok: bool)
+```
+
+* Start policy comparison with independently constructed BASE_PROJECTION,
+  noAdmission and init(0,0) with before equal to base, all verdicts and
+  effects None and all flags false. Compare row zero. For each
+  next row pass only decoded Input and the previous **computed** value.
+  Validate guards and widths before indexing. Rebuild x.Context, target,
+  held and x.Cohort from ordered records using x.cohort_add, checking
+  membership and both digest mappings independently. Use run_queries
+  and check_run_queries for H and P, x.decide_overlap in Future_Reload,
+  x.decide for targets as in visit_change, and existing probe and real
+  slot controls. Capture once from the computed preimage. Derive the
+  abstract writer prediction from full tuple equality and P. Use the
+  bounded in-memory key view of the computed records with production
+  host.decision_context, host.desktop_matches and host.active_cohort.
+  Check root, key, liveness, serial, consistency, sessions and count
+  separately as in the locked guard. Label this
+  as a prediction only. No call to run_desktop on an invented history.
+  Apply full returned records via append_projection, selection or targeted
+  update and refold. Preserve signals, identities, labels and peers.
+  Compare every field in the observable ledger below, including untouched
+  fields, flags and repeated events. Never seed the next step with ITF c.
+  This checks actual policy on every later preimage even when that
+  preimage is unreachable in the original store.
+* For each divergent history obtain a separately sealed, model-derived
+  physicalInit companion from the **same choices**, from row zero.
+  Require independent generation evidence under the unchanged relation
+  before native replay. Follow the paired 109 precedent in the receipt.
+  Recover its driver and extension by digest for review. Bind each
+  proposed witness to physicalInit followed by the exact sequence of
+  existing actions with explicit arguments. Require that every edge
+  belongs to step and check all four assertions at every index. Keep
+  these supplemental witnesses outside original discovery inventories.
+  choice_of preserves all operands except that a fresh Run's target is
+  derived from that history's next (canonical choice target zero,
+  derived_next true). Check the raw target in each history before
+  normalizing. Frozen target stays captured. Compare indices, lengths,
+  enabledness and choices one for one. Record every raw operand and
+  state delta by field, including mode, and distinguish exact operands
+  from paired choices. Require the original exact-operand comparison
+  separately. A changed target leaves exact equality unresolved.
+  A disabled edge or missing companion leaves that pair open with the
+  exact row and remaining range. Never truncate, skip or substitute.
+* Pass the complete companion to unchanged replay with physical=true
+  on its own fresh store. Require every locked observation, refusal
+  image, callback and durable successor through the final row and
+  teardown. Preserve the recursive pre-Start suffix check. Neither
+  policy predictions nor a regenerated physical ITF count as native
+  observations. Join the two results by producer, digest, index and
+  row. Report strict, policy, paired durable and exact-word outcomes
+  separately even after reconvergence. Only complete success yields
+  Coverage{61,61} for a random pair. Never add paired counts to the
+  independent 61,000 physical rows or the old strict totals.
+
+For the first implementation use the existing overlap test binary
+with a single named test per isolated invocation. The external plan
+binds one historical path and, for pair checks, one physical path.
+Require exact file seals and row counts before passing borrowed arrays.
+Emit one ordered record per checked index with both input identities,
+comparison kind, expected and observed values for each difference,
+and completion status. Derive physical completion from successful
+strict traversal and cleanup of the entire companion. On failure keep
+the first diagnostic and withhold unobserved rows. Refuse partial,
+duplicate, unexpected or missing records. Keep these streams separate
+from every existing strict command.
+
+Site borrows its path and first-failure sink. The caller owns decoded
+arrays and arena through synchronous comparison and all callbacks.
+State, Choice and Coverage are bounded values. The policy fixture owns
+its root and plans, borrowed read-only for mapping. It never publishes
+abstract records. Each durable replay owns its own store, images and
+private directory through checked close. Preserve callback lifetimes,
+release each image once, check allocation, I/O and cleanup errors before
+publishing success. Return zero values and false on failure, with the
+first specific diagnostic retained separately. No threads or retained
+row pointers.
+
+Require refusal tests for reordered or omitted pairs, changed target,
+mode, guard, digest, callback, earlier failure, extra output, false
+success, truncated tail, and individual corruption at the failed row,
+first suffix row and row 60. Include a late peer or label mutation
+in an otherwise valid history. Restore each clean control. Missing
+generation support for a prescribed word requires a separately reviewed
+additive witness plan before proceeding. No new transition system or
+exact algorithm is proposed. These are observations of existing
+relations. A genuinely new machine requires its own reviewed Quint
+invariant, simulation and model check first. A new exact algorithm
+requires its own Lean statement and proof first. Neither replaces any
+existing obligation below.
+
 ## Invariant and disposition
 
 Under one key lock, every durable Run append requires the exact reviewed
