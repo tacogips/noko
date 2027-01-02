@@ -2549,3 +2549,57 @@ the existing envelope contract. The initial mismatch was in the assertion.
 This manual observation establishes no write, Cloud service, saved workflow,
 recovery, revoke, failure-path, browser-wide or long-term refresh coverage.
 Operator parity, full integration and release acceptance remain open.
+
+## D48–D59 local CLI observations at `5e2e7b280`
+
+These logs record bounded local native CLI observations on the same reused
+CLI and storage binary pair. The reuse supplies no fresh build provenance.
+D48–D56 used selected test functions and supplemental private checks.
+For D49–D56 the short `gql` commands ran directly, with `graphql` as a
+separate control.
+
+- D48 (`d48run792.log`) called `reads` and `paging`. A supplemental
+  `workflow versions` read before 3 with limit 1 returned only noncurrent
+  2 in JSON and matching pretty text. The sampled catalog stayed stable.
+  Before 1 was empty. A separate 102-version history gave 100 by default
+  and 51, 50 before 52 with limit 2.
+- D49, D50, D52 (`d49run793.log`) covered help and file/runtime schema.
+  Each prefix and each of `document` and `execute` exercised four source
+  forms, 27 file cases, usage and resolver refusals. The blank-bot mutation
+  returned `UNKNOWN_FIELD`. Run 7 had already succeeded when status was
+  read. No parked run was sampled. The 510 helper checks exclude private
+  assertions. Detailed file boundary probes used `graphql execute`.
+- D51, D53, D56 (`d51run794.log`) sampled `inspect-session`, `session`
+  and `workflow-session` in default, JSON, JSONL and text modes. Five
+  fixtures and 13 refusal groups each covered 24 combinations. The
+  private harness failed when default `graphql session` on copied
+  family 8 returned `SESSION_STORE_ERROR`. It stopped before damaging
+  that family or completing the original privacy scan. The cause of
+  the copied-family refusal remains unknown.
+  In `d51run795.log` each of six fresh families was read successfully
+  before removing, linking or truncating its binding or receipt. Each
+  refusal covered 24 combinations with unchanged trees, as did missing
+  run 99 and missing root. Only this continuation recorded 439 helper
+  assertions and 199 snapshot samples.
+- D54, D55 (`d54run796.log`) used one synthetic provider launch for
+  monitored run 9. After success, `session-health` and `session-progress`
+  agreed on stable fields with ages checked in time windows. The 323
+  helper checks included JSON, text and monitor refusals. Inline family 8
+  was sampled for progress refusal only. No live provider was involved.
+- D57 (`d57run788.log`) ran the native agenthook check program, exit 0
+  across 11 groups. One redacted `hook gemini` receipt stayed unchanged
+  after malformed input, duplicate dry-run and disabled recording.
+- D58 (`d58native789.log`) and D59 (`d59native789.log`) ran the native
+  model_list and providers check programs. Both exited 0 with zero failures
+  in 1,900 and 2,174 checks respectively. They covered first-match
+  `model show` and guarded provider writes, including reopening a committed
+  removal after output failure and refusing a stale retry. No CLI `save`
+  verb was exercised. Both private wrappers exited 1. The log-only
+  recheck (`d58790log.log`) attributed the failures to expectations for
+  the unresolved CLI path and for output without the extra reopen result
+  line. Neither program ran again.
+
+The private harnesses provide observational evidence only. These observations
+decide or waive no full native, historical-equivalence, Raven-dependent
+formal, release or integration gate, and no individual D48–D59 migration
+or ledger disposition.
