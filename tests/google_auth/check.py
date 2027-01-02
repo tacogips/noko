@@ -1278,7 +1278,7 @@ def noko_cli(c):
 
     reader = advertised[0]
     out, err = noko(*reader[2:-1], "1", code=5, env=env)
-    prompt = ("Finish sign-in in this command within 1 seconds. If it expires, rerun login and use the fresh link. "
+    prompt = ("Finish sign-in in this command within 1 second. If it expires, rerun login and use the fresh link. "
               "Never paste a callback URL.")
     shipped_timeout(c, out, err, [prompt, instruction],
                     timeout_message + " The sign-in limit was 1 second. Rerun login with --no-browser and use the "
