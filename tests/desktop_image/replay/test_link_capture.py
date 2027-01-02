@@ -1,6 +1,7 @@
 """Check the closed link diagnostic with inert files and a synthetic Popen."""
 from contextlib import redirect_stderr
 from dataclasses import asdict
+from errno import EACCES, ENOTDIR
 from io import StringIO
 import json
 import os
@@ -104,6 +105,143 @@ class OwnerCommandTests(unittest.TestCase):
         self.assertEqual(check.BOUND_FILES.count(path), 1)
 
 
+class ObservationTests(unittest.TestCase):
+    def setUp(self):
+        scratch = self.enterContext(tempfile.TemporaryDirectory(prefix="image-lookup-"))
+        self.root = Path(scratch).resolve()
+        self.sdk = self.root / "SDK.v1"
+        self.lib = self.sdk / "usr" / "lib"
+        self.lib.mkdir(parents=True)
+        self.file = self.lib / "libSystem.tbd"
+        self.file.write_bytes(b"synthetic stub")
+        self.pin = Input(self.file, digest(b"synthetic stub"))
+
+    def test_shared_target_and_raw_sdk_hops_hash_one_physical_pin(self):
+        selected = self.root / "SDK"
+        selected.symlink_to("./SDK.v1")
+        alias = self.lib / "libm.tbd"
+        alias.symlink_to(b"../lib/./libSystem.tbd")
+        absolute = self.root / "absolute.tbd"
+        absolute.symlink_to(self.file)
+        raw = selected / "usr/lib/libm.tbd"
+        with patch.object(link_capture, "file_mark", wraps=link_capture.file_mark) as mark:
+            snapshot = link_capture.observe((self.pin, self.pin), (raw, absolute, self.file, selected))
+        mark.assert_called_once_with(self.file, expected=self.pin.sha256)
+        first, second, direct, sdk = snapshot.lookups
+        self.assertEqual([entry.operand for entry in snapshot.lookups], [raw, absolute, self.file, selected])
+        self.assertEqual([entry.physical for entry in (first, second, direct)], [self.file] * 3)
+        self.assertEqual(first.hops, (
+            link_capture.Hop(selected, check.identity(selected.lstat()), b"./SDK.v1"),
+            link_capture.Hop(alias, check.identity(alias.lstat()), b"../lib/./libSystem.tbd"),
+        ))
+        self.assertEqual(second.hops[0].text, os.fsencode(self.file))
+        self.assertFalse(direct.hops)
+        self.assertEqual((sdk.physical, sdk.parent_id), (self.sdk, check.identity(self.sdk.stat())))
+        self.assertEqual(first.parent, self.lib)
+        self.assertEqual(first.parent_id, check.identity(self.lib.stat()))
+
+    def test_missing_ancestor_and_absent_search_root_keep_entire_suffix(self):
+        selected = self.root / "selected"
+        selected.symlink_to(self.sdk)
+        paths = (selected / "usr/lib/missing/libm.tbd", self.root / "opt/lib")
+        before = link_capture.observe((), paths)
+        first, second = before.lookups
+        self.assertEqual((first.parent, first.missing_suffix, first.physical),
+                         (self.lib, ("missing", "libm.tbd"), None))
+        self.assertEqual(first.parent_id, check.identity(self.lib.stat()))
+        self.assertEqual((second.parent, second.missing_suffix, second.physical),
+                         (self.root, ("opt", "lib"), None))
+        (self.root / "opt").mkdir()
+        after = link_capture.observe((), paths)
+        self.assertEqual(after.lookups[1].missing_suffix, ("lib",))
+        self.assertNotEqual(before, after)
+        (self.lib / "missing").mkdir()
+        (self.lib / "missing/libm.tbd").write_bytes(b"unreviewed")
+        with self.assertRaisesRegex(Rejected, "unreviewed or changed lookup file"):
+            link_capture.observe((), paths)
+
+    def test_dangling_cycles_and_nonterminal_files_are_not_missing(self):
+        dangling, loop, second, trailing = (self.root / name for name in ("dangling", "loop", "second", "trailing"))
+        dangling.symlink_to("unavailable/SDK")
+        loop.symlink_to(second)
+        second.symlink_to(loop)
+        trailing.symlink_to(os.fsencode(self.file) + b"/")
+        for path, reason in ((dangling, "dangling"), (dangling / "lib", "dangling"),
+                             (loop, "cycle"), (self.file / "child", "non-directory"),
+                             (trailing, "non-directory")):
+            with self.subTest(path=path), self.assertRaisesRegex(Rejected, reason):
+                link_capture.observe((self.pin,), (path,))
+
+    def test_denied_and_enotdir_stat_are_not_missing(self):
+        path = self.lib / "unreadable"
+        named_id = link_capture._named_id
+        for code in (EACCES, ENOTDIR):
+            def failed_stat(candidate, parent):
+                if candidate == path:
+                    raise OSError(code, "synthetic failed stat")
+                return named_id(candidate, parent)
+
+            with self.subTest(code=code), patch.object(link_capture, "_named_id", side_effect=failed_stat), \
+                 self.assertRaisesRegex(Rejected, "synthetic failed stat"):
+                link_capture.observe((), (path,))
+
+    def test_changed_readlink_is_refused_between_equal_stat_checks(self):
+        alias = self.root / "alias"
+        alias.symlink_to(self.sdk)
+        alternate = self.root / "replacement"
+        alternate.symlink_to(self.sdk)
+        readlink = os.readlink
+
+        def replace_after_read(name, *, dir_fd=None):
+            raw = readlink(name, dir_fd=dir_fd)
+            if name == b"alias":
+                alternate.replace(alias)
+            return raw
+
+        with patch.object(os, "readlink", side_effect=replace_after_read), \
+             self.assertRaisesRegex(Rejected, "lookup link changed"):
+            link_capture.observe((), (alias,))
+
+    def test_lookup_refuses_when_the_first_missing_component_appears_during_sampling(self):
+        parent = self.lib / "new"
+        path = parent / "libm.tbd"
+        lookup = link_capture._lookup
+
+        def appearance(operand):
+            observation = lookup(operand)
+            if not parent.exists():
+                parent.mkdir()
+            return observation
+
+        with patch.object(link_capture, "_lookup", side_effect=appearance), \
+             self.assertRaisesRegex(Rejected, "lookup changed during observation"):
+            link_capture.observe((), (path,))
+
+    def test_same_byte_replacement_or_new_link_during_observation_refuses(self):
+        replacement = self.lib / "replacement"
+        replacement.write_bytes(self.file.read_bytes())
+        mark_file = link_capture.file_mark
+        for action in (lambda: replacement.replace(self.file), lambda: os.link(self.file, replacement)):
+            def change_after_hash(*args, **kwargs):
+                mark = mark_file(*args, **kwargs)
+                action()
+                return mark
+
+            with patch.object(link_capture, "file_mark", side_effect=change_after_hash), \
+                 self.assertRaisesRegex(Rejected, "lookup pin changed"):
+                link_capture.observe((self.pin,), ())
+        with self.assertRaisesRegex(Rejected, "invalid evidence file"):
+            link_capture.observe((self.pin, Input(replacement, self.pin.sha256)), ())
+
+    def test_pin_cannot_use_an_alias_or_conflict_with_another_digest(self):
+        alias = self.root / "alias"
+        alias.symlink_to(self.file)
+        with self.assertRaisesRegex(Rejected, "canonical absolute operand"):
+            link_capture.observe((Input(alias, self.pin.sha256),), (alias,))
+        with self.assertRaisesRegex(Rejected, "conflicting lookup pins"):
+            link_capture.observe((self.pin, Input(self.file, "0" * 64)), ())
+
+
 class CaptureTests(unittest.TestCase):
     def setUp(self):
         scratch = self.enterContext(tempfile.TemporaryDirectory(prefix="image-link-"))
@@ -157,7 +295,13 @@ class CaptureTests(unittest.TestCase):
     def capture(self):
         # This is the real foreground protocol. Popen and group signals are
         # intercepted for the entire test, including unexpected paths.
-        return check._collect(*self.args(), foreground=check.dispatch._foreground)
+        def foreground(command, folder):
+            outcome = check.dispatch._foreground(command, folder)
+            if self.fault == "changed-log":
+                (folder / "child.log").write_bytes(LOG + b"extra log\n")
+            return outcome
+
+        return check._collect(*self.args(), foreground=foreground)
 
     def child(self, argv, *, cwd, env, stdin, stdout, stderr, process_group):
         dep = self.slot / "link.d"
@@ -182,6 +326,12 @@ class CaptureTests(unittest.TestCase):
             {"path": str(path), "length": len(b"inert tool"), "sha256": digest(b"inert tool"),
              "identity": list(check.identity(path.stat()))} for path in (self.compiler, self.linker)
         ])
+        self.assertEqual(request["toolIdentitiesBefore"], [
+            {"path": str(path), "identity": list(check.identity(path.stat()))}
+            for path in (self.compiler, self.linker)
+        ])
+        self.assertEqual({Path(entry["path"]).name for entry in request["modeBefore"]["entries"]},
+                         {"home", "tmp", "logs", "slots"})
         self.assertEqual((self.mutations / self.mode / "fixture.itf.json").read_bytes(), b"synthetic fixture\n")
         self.assertFalse(self.manifest.exists())
         if self.fault == "spawn-error":
@@ -215,22 +365,39 @@ class CaptureTests(unittest.TestCase):
                 (self.slot / "odin-De34").mkdir()
         if self.fault == "unreviewed":
             (self.slot / "unexpected").write_bytes(b"unreviewed leftover")
+        if self.fault == "unreviewed-mode":
+            (binary.parent / "leftover.o").write_bytes(b"unreviewed mode leftover")
         if self.fault == "symlink":
             (self.slot / "unexpected").symlink_to(self.compiler)
         if self.fault == "hardlink":
             os.link(dep, self.slot / "unexpected")
         if self.fault == "fifo":
             os.mkfifo(self.slot / "unexpected")
+        if self.fault in ("changed-request", "changed-tool"):
+            original = self.folder / "request.json" if self.fault == "changed-request" else self.linker
+            replacement = self.work / "replacement"
+            replacement.write_bytes(original.read_bytes())
+            replacement.chmod(original.stat().st_mode & 0o777)
+            replacement.replace(original)
+        if self.fault == "linked-tool":
+            os.link(self.linker, self.work / "linked-tool")
+        if self.fault == "dirty-child":
+            self.dirty = True
+        if self.fault == "changed-slot":
+            parked = self.work / "parked-slot"
+            self.slot.rename(parked)
+            self.slot.mkdir(mode=0o700)
+            (parked / dep.name).rename(dep)
         return SyntheticChild(self.fault)
 
-    def evidence(self, status, code, *, success):
+    def evidence(self, status, code, *, success, log_complete=True):
         report = json.loads(self.manifest.read_bytes())
         self.assertEqual((report["accepted"], report["result"], report["exit"]),
                          (False, "complete" if success else "failed", code))
         outcome = json.loads((self.folder / "outcome.json").read_bytes())
         self.assertEqual((outcome["state"], outcome["exit"]), (status, code))
         self.assertEqual(report["outcome"], outcome)
-        self.assertTrue(report["logComplete"])
+        self.assertEqual(report["logComplete"], log_complete)
         for key in ("request", "log", "outcomeFile"):
             entry = report[key]
             raw = Path(entry["path"]).read_bytes()
@@ -239,6 +406,11 @@ class CaptureTests(unittest.TestCase):
             self.assertEqual(Path(report["log"]["path"]).read_bytes(), b"x" * (check.LOG_LIMIT + 1))
         elif self.fault == "spawn-error":
             self.assertEqual(Path(report["log"]["path"]).read_bytes(), b"\nsynthetic spawn failure\n")
+        elif self.fault == "sigterm":
+            self.assertEqual(Path(report["log"]["path"]).read_bytes(),
+                             LOG + f"\nreceived signal {signal.SIGTERM}\n".encode())
+        elif self.fault == "changed-log":
+            self.assertEqual(Path(report["log"]["path"]).read_bytes(), LOG + b"extra log\n")
         else:
             self.assertEqual(Path(report["log"]["path"]).read_bytes(), LOG)
         self.assertEqual(report["slotAfter"]["path"], str(self.slot))
@@ -342,17 +514,75 @@ class CaptureTests(unittest.TestCase):
 
     def test_nonzero_timeout_and_interruption_keep_numeric_exit_and_evidence(self):
         for fault, state, code in (("nonzero", "exited", 17), ("timeout", "timeout", -signal.SIGKILL),
-                                   ("interrupted", "interrupted", -signal.SIGKILL)):
+                                   ("interrupted", "interrupted", -signal.SIGKILL),
+                                   ("sigterm", "interrupted", -signal.SIGKILL)):
             with self.subTest(fault=fault):
                 self.new_capture(fault=fault)
+                prior = signal.getsignal(signal.SIGTERM)
                 with self.assertRaisesRegex(Rejected, "evidence:"):
                     self.capture()
+                self.assertEqual(signal.getsignal(signal.SIGTERM), prior)
                 report = self.evidence(state, code, success=False)
                 self.assertIn("failure" if fault != "nonzero" else "issues", report)
                 if fault == "nonzero":
                     self.kill.assert_not_called()
                 else:
                     self.kill.assert_called_once_with(SyntheticChild.pid, signal.SIGKILL)
+
+    def test_hardlinked_tools_leave_all_identities_before_refusing(self):
+        os.link(self.compiler, self.work / "shared-odin")
+        with self.assertRaisesRegex(Rejected, "invalid evidence file"):
+            self.capture()
+        self.popen.assert_not_called()
+        report = json.loads(self.manifest.read_bytes())
+        self.assertEqual((report["accepted"], report["result"], report["exit"]), (False, "failed", None))
+        self.assertEqual(report["toolIdentitiesBefore"], [
+            {"path": str(path), "identity": list(check.identity(path.lstat()))}
+            for path in (self.compiler, self.linker)
+        ])
+        self.assertEqual([entry["identity"][3] for entry in report["toolIdentitiesBefore"]], [2, 1])
+        self.assertFalse((self.folder / "child.log").exists())
+
+    def test_distinct_tool_paths_with_shared_identity_refuse_before_child(self):
+        shim = self.work / "shim"
+        os.link(self.linker, shim)
+        run, revision, mode, target, compiler, _, mutations, fixture = self.args()
+        with self.assertRaisesRegex(Rejected, "reused tool identity"):
+            check._collect(run, revision, mode, target, compiler, (self.linker, shim), mutations, fixture,
+                           foreground=check.dispatch._foreground)
+        self.popen.assert_not_called()
+        report = json.loads(self.manifest.read_bytes())
+        self.assertFalse(report["accepted"])
+        _, linker, shim_entry = report["toolIdentitiesBefore"]
+        self.assertEqual(linker["identity"], shim_entry["identity"])
+        self.assertEqual(shim_entry["identity"][3], 2)
+
+    def test_changes_during_child_keep_failed_evidence(self):
+        controls = {
+            "changed-request": "capture request changed during launch",
+            "changed-tool": "observed capture tools changed",
+            "linked-tool": "invalid evidence file in capture tools",
+            "changed-log": "capture log differs from foreground outcome",
+            "dirty-child": "clean",
+            "changed-slot": "capture slot identity changed",
+        }
+        for fault, reason in controls.items():
+            with self.subTest(fault=fault):
+                self.new_capture(fault=fault)
+                with self.assertRaisesRegex(Rejected, reason):
+                    self.capture()
+                report = self.evidence("exited", 0, success=False, log_complete=fault != "changed-log")
+                self.assertTrue(any(reason in message for message in [report.get("failure", ""), *report["issues"]]))
+                if fault == "changed-request":
+                    self.assertNotEqual(report["request"]["identity"],
+                                        list(check.identity((self.folder / "request.json").stat())))
+                if fault in ("changed-tool", "linked-tool"):
+                    before, after = (report[f"toolIdentities{when}"][1]["identity"] for when in ("Before", "After"))
+                    self.assertNotEqual(before[:2] if fault == "changed-tool" else before[3],
+                                        after[:2] if fault == "changed-tool" else after[3])
+                if fault == "linked-tool":
+                    (self.work / "linked-tool").unlink()
+                self.dirty = False
 
     def test_spawn_error_has_log_and_outcome_without_an_invented_exit(self):
         self.new_capture(fault="spawn-error")
@@ -365,6 +595,7 @@ class CaptureTests(unittest.TestCase):
     def test_rejected_files_leave_all_available_products_and_raw_slot_entries(self):
         controls = {
             "unreviewed": "unreviewed capture slot entry",
+            "unreviewed-mode": "unreviewed capture mode entry",
             "two-object-dirs": "multiple temporary object directories",
             "symlink": "unsafe capture slot entry",
             "hardlink": "invalid evidence file",
@@ -385,6 +616,13 @@ class CaptureTests(unittest.TestCase):
                     entry = report["slotAfter"]["entries"][-1]
                     self.assertFalse(entry["expected"])
                     self.assertEqual(entry["sha256"], digest(b"unreviewed leftover"))
+                if fault == "unreviewed-mode":
+                    leftover = self.run / self.mode / "leftover.o"
+                    self.assertNotIn(str(leftover), {entry["path"] for entry in report["modeBefore"]["entries"]})
+                    entry = next(entry for entry in report["modeAfter"]["entries"] if entry["path"] == str(leftover))
+                    self.assertFalse(entry["expected"])
+                    self.assertEqual(entry["identity"], list(check.identity(leftover.lstat())))
+                    self.assertEqual(leftover.read_bytes(), b"unreviewed mode leftover")
                 if fault.startswith("large-") and fault != "large-log":
                     name = "dependencyInfo" if fault == "large-dep" else "graph"
                     self.assertEqual(report["products"][name]["length"], check.LOG_LIMIT + 1)
@@ -403,6 +641,11 @@ class SyntheticChild:
             raise AssertionError(f"wrong child timeout: {timeout}")
         if self.fault == "interrupted":
             raise KeyboardInterrupt
+        if self.fault == "sigterm":
+            handler = signal.getsignal(signal.SIGTERM)
+            if not callable(handler):
+                raise AssertionError("collector did not install a SIGTERM handler")
+            handler(signal.SIGTERM, None)
         if self.fault == "timeout":
             raise subprocess.TimeoutExpired("synthetic", timeout)
         return 17 if self.fault == "nonzero" else 0

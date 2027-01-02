@@ -783,14 +783,7 @@ def _stage_marks(index, records, roots, historical_root, bound):
         if value in executable_paths:
             mark = alias_capture._interpreter_mark(path, sha)
         elif value in builds.by_path:
-            # Build inputs may be large. Use the existing streaming descriptor
-            # with the same single-link rule used by Dispatch.
-            with directory(path.parent):
-                before = identity(path.lstat())
-                checked = dispatch._describe(path)
-                _require(checked["sha256"] == sha and identity(path.lstat()) == before,
-                         f"reviewed build input changed: {path}")
-            mark = Mark(path, before, sha)
+            mark = link_capture.file_mark(path, expected=sha)
         else:
             length = evidence.lengths.get(value)
             cap = length if length is not None else LOG_LIMIT
@@ -1084,6 +1077,12 @@ def collect(run: Path, revision: str, mode: str, target: str, compiler: Path,
 
 def _collect(run, revision, mode, target, compiler, tools, mutations_root, fixture, *, foreground):
     """Exercise the diagnostic protocol with an explicitly supplied child runner."""
+    with interruptible():
+        return _collect_diagnostic(run, revision, mode, target, compiler, tools, mutations_root, fixture,
+                                   foreground=foreground)
+
+
+def _collect_diagnostic(run, revision, mode, target, compiler, tools, mutations_root, fixture, *, foreground):
     modes = check_modes.select(("none", "speed"))
     _require(mode in modes, f"unknown capture mode: {mode!r}")
     package, slot = _build_slot(run / mode, target, capture=True)
@@ -1092,7 +1091,7 @@ def _collect(run, revision, mode, target, compiler, tools, mutations_root, fixtu
     _require(run.parent.is_relative_to(ROOT / ".raven"), "capture run must be under this checkout's .raven")
     _require(not mutations_root.is_relative_to(ROOT), "capture mutation storage overlaps checkout")
     for path in (compiler, *tools):
-        canonical_operand(path)
+        link_capture.absolute_operand(path)
         _require(not path.is_relative_to(run) and not path.is_relative_to(mutations_root),
                  f"capture tool overlaps work storage: {path}")
 
@@ -1105,10 +1104,7 @@ def _collect(run, revision, mode, target, compiler, tools, mutations_root, fixtu
     link_capture.require_absent(run, "capture run")
     link_capture.require_absent(mutations_root / mode, "capture mutation slot")
     tool_paths = (compiler, *(path for path in tools if path != compiler))
-    marks = link_capture.observed_tools(tool_paths)
-    _require(compiler.name == "odin" and marks[0].identity[2] & 0o111, "invalid capture compiler executable")
 
-    # These observations are evidence, not independent pins for a future owner.
     command = build_command(compiler, package, mode, target, slot, (), flags)
     dispatch._mkdir(run)
     prepare_mode(run, mode, mutations_root, fixture)
@@ -1121,20 +1117,35 @@ def _collect(run, revision, mode, target, compiler, tools, mutations_root, fixtu
     issues = []
     before = link_capture.slot_inventory(slot, issues)
     _require(not issues and not before["entries"], f"capture slot is not fresh: {slot.root}")
+    mode_before = link_capture.mode_inventory(slot, issues, products=False)
+    _require(not issues, f"unexpected capture mode inventory: {mode_before['path']}")
     for output in command.outputs:
         link_capture.require_absent(output, "capture output")
+    # Observe every supplied tool before enforcing strict single-link admission.
+    tool_ids = link_capture.tool_identities(tool_paths, issues)
+    report = {"kind": "link-diagnostic", "accepted": False, "result": "failed", "mode": mode,
+              "target": target, "issues": issues, "toolIdentitiesBefore": tool_ids,
+              "slotBefore": before, "modeBefore": mode_before, "exit": None, "logComplete": False}
+    try:
+        marks = link_capture.observed_tools(tool_paths, tool_ids)
+        _require(compiler.name == "odin" and marks[0].identity[2] & 0o111, "invalid capture compiler executable")
+    except (OSError, ValueError, RuntimeError) as error:
+        report["failure"] = str(error)
+        dispatch._write(manifest, dispatch._json(evidence_value(report)))
+        raise Rejected(f"{error}; evidence: {manifest}") from error
+
     request_path = folder / "request.json"
     written = dispatch._write(request_path, dispatch._json(evidence_value({
         "kind": "link-diagnostic", "accepted": False, "revision": revision, "raven": raven,
         "modes": modes, "mode": mode, "target": target, "command": asdict(command),
         "toolsObserved": [mark.evidence() for mark in marks],
-        "slotBefore": before, "absentOutputs": command.outputs,
+        "toolIdentitiesBefore": tool_ids, "slotBefore": before, "modeBefore": mode_before,
+        "absentOutputs": command.outputs,
     })))
     request = link_capture.file_mark(request_path, private=True)
     _require(request.sha256 == written["sha256"] and request.identity[6] == written["length"],
              "capture request changed before launch")
-    report = {"kind": "link-diagnostic", "accepted": False, "result": "failed", "mode": mode,
-              "target": target, "request": request.evidence(), "issues": issues}
+    report["request"] = request.evidence()
     failure = None
     returned = None
     try:
@@ -1144,9 +1155,11 @@ def _collect(run, revision, mode, target, compiler, tools, mutations_root, fixtu
     finally:
         try:
             _capture_evidence(folder, slot, before, returned, report)
+            after = link_capture.tool_identities(tool_paths, issues)
+            report["toolIdentitiesAfter"] = after
             _require(link_capture.file_mark(request_path, private=True) == request,
                      "capture request changed during launch")
-            _require(link_capture.observed_tools(tool_paths) == marks, "observed capture tools changed")
+            _require(link_capture.observed_tools(tool_paths, after) == marks, "observed capture tools changed")
             check_revision(ROOT, revision)
         except BaseException as error:
             if failure is None:
@@ -1195,12 +1208,23 @@ def _capture_evidence(folder, slot, before, returned, report):
     report["slotAfter"] = link_capture.slot_inventory(slot, issues)
     if report["slotAfter"].get("identity", ())[:2] != before["identity"][:2]:
         issues.append("capture slot identity changed")
+    mode_after = link_capture.mode_inventory(slot, issues, products=True)
+    report["modeAfter"] = mode_after
+    mode_before = report["modeBefore"]
+    mode_directories = {entry["path"]: entry["identity"][:3] for entry in mode_before["entries"]}
+    mode_entries = {entry["path"]: entry["identity"] for entry in mode_after["entries"]
+                    if entry["identity"] is not None}
+    if (mode_after.get("identity", ())[:3] != mode_before["identity"][:3]
+        or any(mode_entries.get(path, ())[:3] != expected for path, expected in mode_directories.items())):
+        issues.append("capture mode directory identity changed")
     products = {}
     dep_entry = next((entry for entry in report["slotAfter"]["entries"] if entry["path"] == str(slot.dep)), None)
     for name, path, cap in (("binary", slot.binary, None), ("graph", slot.graph, LOG_LIMIT),
                             ("dependencyInfo", slot.dep, LOG_LIMIT)):
         mark = link_capture.inspected_file(path, issues, cap=cap)
         products[name] = mark.evidence() if mark else None
+        if name != "dependencyInfo" and mark and mode_entries.get(str(path)) != mark.identity:
+            issues.append(f"capture product changed after mode inventory: {path}")
         if name == "dependencyInfo" and mark and (
             dep_entry is None or any(dep_entry[key] != value for key, value in products[name].items())
         ):
