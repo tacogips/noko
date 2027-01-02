@@ -100,24 +100,18 @@ task_serve_refuses_every_alias_and_repeated_root :: proc(t: ^testing.T) {
 task_serve_single_root_lookup_reaches_the_store_once :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	buf: [posix.PATH_MAX + 1]u8
-	parent := posix.realpath(".raven", raw_data(buf[:]))
-	if parent == nil { testing.fail_now(t, "cannot resolve the Raven fixture directory") }
-	n := len(string(parent))
-	suffix := "/task-serve-XXXXXX"
-	if n + len(suffix) >= len(buf) { testing.fail_now(t, "fixture path too long") }
-	copy(buf[n:], suffix)
-	// realpath may leave bytes of the longer symlink spelling after its result.
-	buf[n + len(suffix)] = 0
-	if posix.mkdtemp(raw_data(buf[:])) == nil { testing.fail_now(t, "cannot create the fixture store") }
-	defer posix.rmdir(cstring(raw_data(buf[:])))
-	root := string(buf[:n + len(suffix)])
+	identity: Web_Identity
+	root, created := web_fixture_create(t, buf[:], "/task-serve-XXXXXX", &identity)
+	if !created { return }
+	defer web_fixture_remove(t, cstring(&buf[0]), identity, populated = false)
 
 	for body in ([]string {
 		`{"query":"{ taskHandover(taskId: \"t-a\") { handover { handoverId } errors { code } } }"}`,
 		`{"query":"# x: taskHandover\n{ taskHandover(taskId: \"t-a\") { handover { handoverId } errors { code } } }"}`,
 		`{"query":"query($id: String!) { taskHandover(taskId: $id) { handover { handoverId } errors { code } } }","variables":{"id":"t-a"}}`,
 	}) {
-		server := new(Task_Server)
+		server, alloc_err := new(Task_Server)
+		if !testing.expect(t, alloc_err == nil, "cannot allocate task server") { return }
 		defer free(server)
 		task_server_init(server, {profile = .Packet, root = root, topic = "topic:demo", task = "t-a"})
 		testing.expect(t, task_server_mount_ok(server))

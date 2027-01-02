@@ -14,6 +14,8 @@ import "core:mem/virtual"
 import "core:strings"
 import "core:testing"
 import gmail "../gmail"
+import ga "../gmail/spec"
+import intent "intent"
 import registry "../registry"
 import transport "../transport"
 
@@ -393,8 +395,84 @@ check_original_scratch :: proc(t: ^testing.T) {
 	}
 }
 
+// A nil environment marks the point where preparation would read the original.
+@(private = "file")
+expect_saved_mail_trial :: proc(t: ^testing.T, op: ga.ID, input: []u8, status: gmail.Status, problem := Problem.None, detail := "", match_hash := true) {
+	a := context.allocator
+	scratch := Scrub{backing = a}
+	defer scrub_destroy(&scratch)
+	work := scrub_allocator(&scratch)
+	context.temp_allocator = work
+	plan := Saved_Plan{allocator = a}
+	defer saved_plan_destroy(&plan)
+	summary, err := strings.builder_make(a)
+	if !testing.expect_value(t, err, nil) {return}
+	defer {
+		if len(summary.buf) != 0 {mem.zero_explicit(raw_data(summary.buf), len(summary.buf))}
+		strings.builder_destroy(&summary)
+	}
+	digest := saved_hash(input if match_hash else nil)
+	hex: [64]u8
+	req := Saved_Request{operation = op, account = "reader"}
+	if op == .Draft_Update {req.selection.values[.Id] = "d1"}
+	if ga.get(op).reader != "" {req.selection.values[.Message] = "m1"}
+	req.selection.values[.Mail_Hash] = intent.hex_encode(digest[:], hex[:])
+
+	result := saved_prepare_mail(req, input, nil, &plan, &summary, work)
+	testing.expectf(t, result.st == status && result.trouble.problem == problem && result.trouble.detail == detail,
+		"%v with %d input bytes: got %v, want %v/%v %q", op, len(input), result, status, problem, detail)
+	testing.expect(t, plan.original == {} && plan.body == nil && plan.upload == nil)
+	testing.expect_value(t, len(summary.buf), 0)
+}
+
+@(private = "file")
+check_saved_mail_trials :: proc(t: ^testing.T) {
+	MAIL :: `{"from":"sender@example.test","to":["recipient@example.test"],"text":"Text"`
+	OMITTED :: MAIL + `}`
+	CONTROL :: MAIL + `,"subject":"one\ntwo"}`
+	SUBJECT_START :: MAIL + `,"subject":"`
+	SUBJECT_END :: `"}`
+	long_subject: [len(SUBJECT_START) + 901 + len(SUBJECT_END)]u8
+	copy(long_subject[:], SUBJECT_START)
+	for &c in long_subject[len(SUBJECT_START):][:901] {c = 'x'}
+	copy(long_subject[len(SUBJECT_START) + 901:], SUBJECT_END)
+	for op in ([4]ga.ID{.Draft_Reply, .Send_Reply, .Draft_Forward, .Send_Forward}) {
+		expect_saved_mail_trial(t, op, transmute([]u8)string(OMITTED), .Denied)
+		expect_saved_mail_trial(t, op, long_subject[:], .Denied)
+	}
+	for op in ([3]ga.ID{.Draft_Create_Mail, .Draft_Update, .Send_Message}) {
+		expect_saved_mail_trial(t, op, transmute([]u8)string(OMITTED), .Invalid, .Mail_Field, "subject")
+		expect_saved_mail_trial(t, op, long_subject[:], .Invalid, .Mail_Field, "subject")
+	}
+	expect_saved_mail_trial(t, .Draft_Reply, transmute([]u8)string(CONTROL), .Invalid, .Mail_Field, "subject")
+	expect_saved_mail_trial(t, .Draft_Reply, long_subject[:], .Invalid, match_hash = false)
+
+	// As in size_limit_is_exact, the text encodes to 25,542,072 bytes plus
+	// 336,080 CRLF pairs. Five sender bytes replace "Hello" in the 168 header bytes.
+	// The empty trial subject fits at 26,214,400 bytes. "X" would add one byte.
+	AT_LIMIT :: `{"from":"senderxxxxx@example.test" ,"to":["recipient@example.test"],"subject":"X","text":"`
+	OVER_LIMIT :: `{"from":"senderxxxxxx@example.test","to":["recipient@example.test"],"subject":"X","text":"`
+	TEXT_BYTES :: 19_156_554
+	if !testing.expect_value(t, len(AT_LIMIT), len(OVER_LIMIT)) {return}
+	a := context.allocator
+	input, err := make([]u8, len(AT_LIMIT) + TEXT_BYTES + len(SUBJECT_END), a)
+	if !testing.expect_value(t, err, nil) {return}
+	defer {
+		mem.zero_explicit(raw_data(input), len(input))
+		delete(input, a)
+	}
+	copy(input, AT_LIMIT)
+	for &c in input[len(AT_LIMIT):][:TEXT_BYTES] {c = 'x'}
+	copy(input[len(AT_LIMIT) + TEXT_BYTES:], SUBJECT_END)
+	expect_saved_mail_trial(t, .Draft_Reply, input, .Denied)
+	// Spend the JSON whitespace on one more sender byte in the same buffer.
+	copy(input, OVER_LIMIT)
+	expect_saved_mail_trial(t, .Draft_Reply, input, .Invalid, .Too_Large)
+}
+
 @(private)
 check_receipts :: proc(t: ^testing.T) {
+	check_saved_mail_trials(t)
 	check_original_scratch(t)
 	check_unbuilt_requests(t)
 	check_upload_lookups(t)

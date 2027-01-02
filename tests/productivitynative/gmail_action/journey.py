@@ -390,7 +390,19 @@ def frozen(j, approval, suffix=".body"):
 
 
 def mail_writes(suite):
-    for op, method, target, config, original in WRITES:
+    _mail_writes(suite, WRITES, MAIL, MAIL_HASH)
+    saved_reply_trial(suite)
+
+
+def saved_reply_trial(suite):
+    mail_bytes = MAIL.replace(b"Saved Gmail fixture", b"x" * 901, 1)
+    reply = ("draft_reply", "POST", "drafts", {"message": "m1"}, REPLY)
+    _mail_writes(suite, [reply], mail_bytes, hashlib.sha256(mail_bytes).hexdigest(),
+                 journey_name="draft-reply-overlong-subject")
+
+
+def _mail_writes(suite, writes, mail_bytes, mail_hash, *, journey_name=None):
+    for op, method, target, config, original in writes:
         send = op.startswith("send_")
         delete = op == "draft_delete"
         answer = fixture.reply(204) if delete else fixture.json_reply(MESSAGE if send else DRAFT)
@@ -401,24 +413,26 @@ def mail_writes(suite):
             replies = [answer]
         mail_peer, oauth_peer = suite.peers(replies)
         with mail_peer as mail, oauth_peer as oauth:
-            j = suite.journey(op, mail, oauth)
+            j = suite.journey(journey_name or op, mail, oauth)
             j.sign_in("sender" if send else "draft")
             operands = dict(config)
             if not delete:
-                operands["mailSha256"] = MAIL_HASH
+                operands["mailSha256"] = mail_hash
             token = j.register(op, operands)
             flags = ["--allow-send"] if send else []
             if original:
                 flags += ["--connector-reader-grant", "message_get"]
             review_flags = flags + (["--mail", "-"] if not delete else [])
-            before = j.review(op, token, review_flags, MAIL if not delete else None,
+            before = j.review(op, token, review_flags, mail_bytes if not delete else None,
                               label="wrong-step", step="other", exit_code=None)
             assert before is None and not mail.requests
             if not delete:
-                j.review(op, token, review_flags, MAIL + b"\n", label="wrong-hash", exit_code=None)
+                j.review(op, token, review_flags, mail_bytes + b"\n", label="wrong-hash", exit_code=None)
                 assert not mail.requests
-            approval = j.review(op, token, review_flags, MAIL if not delete else None)
+            approval = j.review(op, token, review_flags, mail_bytes if not delete else None)
             assert approval["operation"] == op and len(mail.requests) == (1 if original else 0)
+            if original:
+                assert requests(mail) == [("GET", API + original, b"")]
             body = b"" if delete else frozen(j, approval).read_bytes()
             if not delete:
                 wire = json.loads(body)
@@ -432,7 +446,12 @@ def mail_writes(suite):
                     assert item["threadId"] == "t1"
                     assert str(message["In-Reply-To"]) == "<original@example.invalid>"
                     assert "<older@example.invalid>" in str(message["References"])
+                    if journey_name == "draft-reply-overlong-subject":
+                        assert approval["change"]["threadId"] == "t1"
+                        assert approval["change"]["subject"] == str(message["Subject"]) == "Re: Original subject"
+                        assert str(message["References"]) == "<older@example.invalid> <original@example.invalid>"
                 elif original == FORWARD:
+                    assert approval["change"]["subject"] == str(message["Subject"]) == "Fwd: Raw example"
                     if config.get("as-attachment"):
                         assert any(part.get_content_type() == "message/rfc822" for part in message.iter_attachments())
                     else:
@@ -450,6 +469,7 @@ def mail_writes(suite):
             result = j.result()
             j.run(op, None, flags, approval, label="reopen")
             assert j.result() == result and requests(mail) == expected
+            assert not oauth.requests
 
 
 def image(raw):

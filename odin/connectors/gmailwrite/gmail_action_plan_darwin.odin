@@ -305,7 +305,9 @@ saved_prepare_mail :: proc(r: Saved_Request, input: []u8, env: ^gmail.Env, plan:
 	mail, trouble := mail_parse(input, needs_subject, a)
 	if trouble.problem != .None {return result_of(trouble)}
 	thread := req.thread
-	if _, trial := mime_measure(&mail, "noko-00000000000000000000000000000000"); trial.problem != .None {
+	trial_mail := mail
+	if !needs_subject {trial_mail.subject = ""}
+	if _, trial := mime_measure(&trial_mail, "noko-00000000000000000000000000000000"); trial.problem != .None {
 		return result_of(trial)
 	}
 	if !needs_subject {
