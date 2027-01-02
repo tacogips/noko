@@ -449,15 +449,31 @@ connection_test_post :: proc(t: ^testing.T, r: ^Connection_Test_Rig, op: Connect
 }
 
 @(private)
-connection_test_wait :: proc(t: ^testing.T, r: ^Connection_Test_Rig, phase: Connection_Phase, duration := 12 * time.Second) -> (Connection_View, bool) {
+connection_test_wait :: proc(t: ^testing.T, r: ^Connection_Test_Rig, phase: Connection_Phase, duration := 12 * time.Second, loc := #caller_location) -> (Connection_View, bool) {
+	sampled, worker_present: bool
+	last_phase: Connection_Phase
+	last_op: Connection_Op
+	last_error: sc.Error
+	last_serial: u64
 	deadline := time.tick_add(time.tick_now(), duration)
 	for time.tick_diff(time.tick_now(), deadline) > 0 {
 		connection_test_feed(t, r)
 		c := r.reader.connections
 		view := connection_snapshot(c, connection_profile(&r.reader.last, &r.reader.target))
 		if view.phase == phase && (phase != .Done || c.worker == nil) {return view, true}
+		sampled = true
+		last_phase, last_op, last_error, last_serial = view.phase, view.op, view.error, view.serial
+		worker_present = c != nil && c.worker != nil
 		time.sleep(15 * time.Millisecond)
 	}
-	testing.expect(t, false, "connection screen did not reach the expected phase")
+	prefix :: "connection screen did not reach the expected phase"
+	message: string
+	if sampled {
+		message = fmt.tprintf("%s (caller line=%d, expected phase=%v, last phase=%v, op=%v, error=%v, serial=%d, worker present=%v)",
+			prefix, loc.line, phase, last_phase, last_op, last_error, last_serial, worker_present)
+	} else {
+		message = fmt.tprintf("%s (caller line=%d, expected phase=%v, no sample)", prefix, loc.line, phase)
+	}
+	testing.expect(t, false, message)
 	return {}, false
 }
