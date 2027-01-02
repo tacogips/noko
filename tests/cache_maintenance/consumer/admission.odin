@@ -759,9 +759,9 @@ when cache.CACHE_FAULTS {
 		wal := paired[1]
 		expected := before
 		expected[1] = wal
-		distinct := wal.shape[0] != donor[1].shape[0] || wal.shape[1] != donor[1].shape[1]
+		different_file := wal.shape[0] != donor[1].shape[0] || wal.shape[1] != donor[1].shape[1]
 		donor_unchanged := cache_files(wal_store.root) == donor
-		pair_ready := private_test_file(wal) && distinct && wal.data == donor[1].data && paired == expected && donor_unchanged
+		pair_ready := private_test_file(wal) && different_file && wal.data == donor[1].data && paired == expected && donor_unchanged
 		check(pair_ready, "only a distinct copy of the donor WAL was planted")
 		if !pair_ready {
 			return
