@@ -689,6 +689,8 @@ class CommandReaderTests(unittest.TestCase):
                         link_capture._read_commands(case, argv, candidate)
 
     def test_nonliteral_spellings_and_extra_events(self):
+        truncated_offsets = []
+        padded_controls = 0
         for case, (argv, raw, commands, _) in self.fixtures():
             driver = commands.lines[3]
             ld = commands.lines[-1]
@@ -720,10 +722,24 @@ class CommandReaderTests(unittest.TestCase):
                 end = line.offset + len(line.raw)
                 candidate = raw[:line.offset] + changed + raw[end:]
                 with self.subTest(case=case, old=old, new=new):
-                    with self.assertRaisesRegex(Rejected, f"^unexpected command payload at byte {line.offset}$"):
-                        link_capture._read_command_lines(case, candidate)
-                    with self.assertRaises(Rejected):
+                    payload_error = f"^unexpected command payload at byte {line.offset}$"
+                    full_error = (payload_error if len(candidate) == len(raw)
+                                  else "^unexpected command stderr witness length$")
+                    with self.assertRaisesRegex(Rejected, full_error):
                         link_capture._read_commands(case, argv, candidate)
+                    if len(candidate) < end:
+                        with self.assertRaisesRegex(Rejected, f"^truncated command line at byte {line.offset}$"):
+                            link_capture._read_command_lines(case, candidate)
+                        truncated_offsets.append((case, line.offset))
+
+                        # Restore the witness extent without changing the mutation or its offset.
+                        candidate += b" " * (len(raw) - len(candidate))
+                        self.assertEqual(len(candidate), len(raw))
+                        with self.assertRaisesRegex(Rejected, payload_error):
+                            link_capture._read_commands(case, argv, candidate)
+                        padded_controls += 1
+                    with self.assertRaisesRegex(Rejected, payload_error):
+                        link_capture._read_command_lines(case, candidate)
             for line in commands.lines:
                 start, end = line.offset, line.offset + len(line.raw)
                 for replacement in (b"warning: extra diagnostic\n" + line.raw, line.raw[:-1] + b"\r\n",
@@ -739,6 +755,10 @@ class CommandReaderTests(unittest.TestCase):
                     link_capture._read_command_lines(case, raw + trailer)
                 with self.assertRaisesRegex(Rejected, "^unexpected command stderr witness length$"):
                     link_capture._read_commands(case, argv, raw + trailer)
+        self.assertEqual(truncated_offsets, [
+            (link_capture.Case.P, 181), (link_capture.Case.P, 181), (link_capture.Case.L, 14502),
+        ])
+        self.assertEqual(padded_controls, 3)
 
 
 class SplitReaderTests(unittest.TestCase):
