@@ -11,9 +11,11 @@ import pdfcli "../../pdfcli"
 import runhome "../../runhome"
 import runhost "../../runhost"
 import "base:runtime"
+import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
 import "core:os"
+import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 
@@ -153,56 +155,333 @@ refuse_nth :: proc(
 	return runtime.heap_allocator_proc(nil, mode, size, alignment, old_memory, old_size, loc)
 }
 
+@(private = "file")
+Show_Record :: struct {
+	text:                   []byte, // borrowed from the test for the synchronous call
+	stream:                 pdfcli.Stream,
+	sends, raw_n, copied_n: int,
+	overflow:               bool,
+}
+
+@(private = "file")
+show_sink :: proc(stream: pdfcli.Stream, data: string) -> bool {
+	r := (^Show_Record)(context.user_ptr)
+	r.stream = stream
+	r.sends += 1
+	r.raw_n = len(data)
+	r.copied_n = copy(r.text, data)
+	r.overflow = r.copied_n != r.raw_n
+	return !r.overflow
+}
+
+@(private = "file")
+session_fixture_call :: proc(home: string, args: []string, io: Session_IO, record: rawptr) -> int {
+	previous := context.user_ptr
+	defer context.user_ptr = previous
+	context.user_ptr = record
+	return default_session_at(home, args, io)
+}
+
+@(private = "file")
+session_fixture_report :: proc(
+	t: ^testing.T, home: string, args: []string, want: string,
+	show: ^Show_Record = nil, sweep := false,
+) -> bool {
+	last := 32 if sweep else 1
+	for fail in 1 ..= last {
+		r := Report_Record{fail = fail}
+		io := Session_IO{sink = record_sink}
+		record := rawptr(&r)
+		if sweep {io.builder = {refuse_nth, &r}}
+		if show != nil {
+			buf := show.text
+			show^ = {text = buf}
+			io.sink, record = show_sink, rawptr(show)
+		} else if !testing.expect(t, len(want) < len(r.text)) {
+			return false
+		}
+		code := session_fixture_call(home, args, io, record)
+		sends := show.sends if show != nil else r.sends
+		if r.refused {
+			testing.expectf(t, code == 1 && sends == 0, "%v allocation %d: exit %d, %d sends", args, fail, code, sends)
+			continue
+		}
+		if sweep {
+			// The first allocation and at least one growth must have been refused.
+			testing.expectf(t, fail >= 3, "%v: only %d allocations", args, fail - 1)
+		}
+		if !testing.expectf(t, code == 0 && sends == 1, "%v: exit %d, %d sends", args, code, sends) {
+			return false
+		}
+		if show != nil {
+			if !testing.expect(t, !show.overflow && show.stream == .Out && show.raw_n == len(want) &&
+				show.copied_n == show.raw_n) {return false}
+			return testing.expect_value(t, string(show.text[:show.copied_n]), want)
+		}
+		testing.expect_value(t, r.n, len(want))
+		return testing.expect_value(t, string(r.text[:r.n]), want)
+	}
+	return testing.expectf(t, false, "%v: no successful send in %d attempts", args, last)
+}
+
+@(private = "file")
+Session_Fixture_Run :: struct {
+	n:                              u64,
+	id, store, status, json_prefix: string,
+}
+
+@(private = "file")
+SESSION_FIXTURE_RUNS :: "/.noko/nokoapp/runs"
+
+@(private = "file")
+SESSION_FIXTURE_CHILD :: `/q"\x`
+
+@(private = "file")
+SESSION_FIXTURE_REPORT_CAP :: 6 * 1024 + 128 // longest root plus literal show frame
+
+@(private = "file")
+session_fixture_copy :: proc(buf: []byte, used: ^int, parts: ..string) -> bool {
+	for part in parts {
+		if len(part) > len(buf) - used^ {return false}
+		used^ += copy(buf[used^:], part)
+	}
+	return true
+}
+
+// The result borrows buf until its next use.
+@(private = "file")
+session_fixture_bytes :: proc(t: ^testing.T, buf: []byte, parts: ..string) -> string {
+	used := 0
+	if !testing.expect(t, session_fixture_copy(buf, &used, ..parts), "fixture bytes exceed buffer") {return ""}
+	return string(buf[:used])
+}
+
+// The root borrows buf and must match the entire resolved HOME and decimal path.
+@(private = "file")
+session_fixture_root :: proc(t: ^testing.T, home: string, run: Session_Fixture_Run, buf: []byte) -> string {
+	root, rooted := runhome.root(home, run.n, buf)
+	base := len(home) + len(SESSION_FIXTURE_RUNS) + 1
+	if !testing.expectf(t, rooted && len(root) <= 1023 && len(root) == base + len(run.id) &&
+		root[:len(home)] == home && root[len(home):base] == SESSION_FIXTURE_RUNS + "/" &&
+		root[base:] == run.id, "unexpected fixture root for %q run %s: %q", home, run.id, root) {return ""}
+	return root
+}
+
+@(private = "file")
+session_fixture_reserve :: proc(t: ^testing.T, home: string, run: Session_Fixture_Run) -> bool {
+	n, failure := runhome.reserve(home)
+	if !testing.expectf(t, failure.reason == .None && n == run.n,
+		"reserve %s: got %d (%v)", run.id, n, failure.reason) {return false}
+	root_buf: [1024]byte
+	root := session_fixture_root(t, home, run, root_buf[:])
+	if root == "" {return false}
+	if run.store == "" {return true}
+
+	path_buf: [posix.PATH_MAX]byte
+	store := session_fixture_bytes(t, path_buf[:], root, "/", run.store)
+	if store == "" || !testing.expect(t, os.make_directory(store, {.Read_User, .Write_User, .Execute_User}) == nil, store) {
+		return false
+	}
+	journal := session_fixture_bytes(t, path_buf[:], root, "/", run.store, "/journal")
+	return journal != "" && testing.expect(t, os.write_entire_file(journal, []byte{}, {.Read_User, .Write_User}) == nil, journal)
+}
+
+@(private = "file")
+session_fixture_entries :: proc(t: ^testing.T, path: string, names: []string) {
+	infos, err := os.read_all_directory_by_path(path, context.allocator)
+	if !testing.expect(t, err == nil, path) {return}
+	defer os.file_info_slice_delete(infos, context.allocator)
+	testing.expectf(t, len(infos) == len(names), "%q: expected entries %v, got %d entries", path, names, len(infos))
+	for name in names {
+		found := false
+		for info in infos {
+			if info.name == name {
+				found = true
+				break
+			}
+		}
+		testing.expectf(t, found, "%q: missing %q", path, name)
+	}
+}
+
+@(private = "file")
+session_fixture_tree :: proc(t: ^testing.T, home: string, runs: []Session_Fixture_Run) {
+	path_buf: [posix.PATH_MAX]byte
+	dir := session_fixture_bytes(t, path_buf[:], home, SESSION_FIXTURE_RUNS)
+	if dir == "" {return}
+	ids := [3]string{"1", "2", "3"}
+	session_fixture_entries(t, dir, ids[:len(runs)])
+	for run in runs {
+		facts, failure := runhome.inspect(home, run.n)
+		testing.expectf(t, failure.reason == .None && facts.present && facts.private &&
+			facts.journal == (run.store != "") && facts.snapshot_n == 0, "run %s fixture facts changed", run.id)
+		root_buf: [1024]byte
+		root := session_fixture_root(t, home, run, root_buf[:])
+		if root == "" {return}
+		if run.store == "" {
+			session_fixture_entries(t, root, {})
+			continue
+		}
+		session_fixture_entries(t, root, {run.store})
+		store := session_fixture_bytes(t, path_buf[:], root, "/", run.store)
+		if store == "" {return}
+		session_fixture_entries(t, store, {"journal"})
+		journal := session_fixture_bytes(t, path_buf[:], root, "/", run.store, "/journal")
+		if journal == "" {return}
+		info, err := os.stat(journal, context.temp_allocator)
+		testing.expect(t, err == nil && info.size == 0, journal)
+	}
+}
+
+// Match the literal wire frame and substitute only the store path's escape bytes.
+@(private = "file")
+session_fixture_show_json :: proc(buf: []byte, prefix, root: string) -> string {
+	used := 0
+	if !session_fixture_copy(buf, &used, prefix) {return ""}
+	digits := "0123456789abcdef"
+	for i in 0 ..< len(root) {
+		c := root[i]
+		part := root[i:i+1]
+		escape := [6]byte{'\\', 'u', '0', '0', digits[c >> 4], digits[c & 15]}
+		switch {
+		case c == 0: return ""
+		case c == '"': part = `\"`
+		case c == '\\': part = `\\`
+		case c < 0x20: part = string(escape[:])
+		}
+		if !session_fixture_copy(buf, &used, part) {return ""}
+	}
+	if !session_fixture_copy(buf, &used, "\"}\n") {return ""}
+	return string(buf[:used])
+}
+
+@(private = "file")
+session_fixture_decode :: proc(t: ^testing.T, actual, root: string, run: Session_Fixture_Run) {
+	val, err := json.parse_string(actual, spec = .JSON, allocator = context.allocator)
+	if !testing.expect_value(t, err, json.Error.None) {return}
+	defer json.destroy_value(val, context.allocator)
+	obj, object := val.(json.Object)
+	if !testing.expect(t, object && len(obj) == 5) {return}
+	id, id_ok := obj["sessionId"].(json.String)
+	_, workflow_null := obj["workflowId"].(json.Null)
+	status, status_ok := obj["status"].(json.String)
+	_, version_null := obj["version"].(json.Null)
+	store, store_ok := obj["store"].(json.String)
+	testing.expect(t, id_ok && id == run.id, "decoded sessionId")
+	testing.expect(t, workflow_null, "decoded workflowId")
+	testing.expect(t, status_ok && status == run.status, "decoded status")
+	testing.expect(t, version_null, "decoded version")
+	testing.expect(t, store_ok && store == root, "decoded store")
+}
+
+@(private = "file")
+session_fixture_show :: proc(
+	t: ^testing.T, home: string, run: Session_Fixture_Run, expected, captured: []byte,
+	text := false, sweep := false, escaped_child := false,
+) {
+	root_buf: [1024]byte
+	root := session_fixture_root(t, home, run, root_buf[:])
+	if root == "" {return}
+	show := Show_Record{text = captured}
+	if text {
+		want := session_fixture_bytes(t, expected, "run: 1\nworkflow: -\nversion: -\nstatus: unreadable\nstore: ", root, "\n")
+		if want == "" {return}
+		session_fixture_report(t, home, {"show", run.id}, want, &show, sweep)
+		return
+	}
+
+	want := session_fixture_show_json(expected, run.json_prefix, root)
+	if !testing.expect(t, want != "", "fixture show JSON exceeds its bound or contains NUL") {return}
+	if !session_fixture_report(t, home, {"show", run.id, "--output", "json"}, want, &show, sweep) {return}
+	actual := string(show.text[:show.copied_n])
+	if escaped_child {
+		testing.expect(t, strings.has_suffix(actual, `/q\"\\x/.noko/nokoapp/runs/1"}` + "\n"))
+	}
+	session_fixture_decode(t, actual, root, run)
+}
+
+@(private = "file")
+session_fixture_pages :: proc(t: ^testing.T, home: string) {
+	header :: "SESSION\tWORKFLOW\tSTATUS\n"
+	Page :: struct {status, after, json, table: string}
+	decisive := Page{"unreadable", "3",
+		`[{"sessionId":"1","workflowId":null,"status":"unreadable"}]` + "\n", header + "1\t-\tUnreadable\n"}
+	for page in ([?]Page{
+		decisive,
+		{"unreadable", "",
+			`[{"sessionId":"3","workflowId":null,"status":"unreadable"}]` + "\n", header + "3\t-\tUnreadable\n"},
+		{"unreadable", "1", "[]\n", header},
+		{"not_recorded", "3",
+			`[{"sessionId":"2","workflowId":null,"status":"not_recorded"}]` + "\n", header + "2\t-\tNot recorded\n"},
+		decisive,
+	}) {
+		args: [9]string
+		n := copy(args[:], []string{"list", "--status", page.status, "--limit", "1"})
+		if page.after != "" {n += copy(args[n:], []string{"--after", page.after})}
+		n += copy(args[n:], []string{"--output", "json"})
+		session_fixture_report(t, home, args[:n], page.json)
+		args[n - 1] = "table"
+		session_fixture_report(t, home, args[:n], page.table)
+	}
+}
+
 // A builder that cannot grow sends nothing, whichever allocation fails.
 @(test)
 a_session_report_is_sent_whole_or_not_at_all :: proc(t: ^testing.T) {
 	buf: [posix.PATH_MAX + 1]u8
 	home, made := private_folder(t, &buf)
 	if !made {return}
-	n, failure := runhome.reserve(home)
-	if !testing.expect(t, failure.reason == .None && n == 1) {return}
-	path_buf: [runhome.MAX_NAME + posix.PATH_MAX]u8
-	run_path, rooted := runhome.root(home, n, path_buf[:])
-	if !testing.expect(t, rooted) {return}
-	store := fmt.tprintf("%s/%s", run_path, "0000000000000001")
-	if !testing.expect(t, os.make_directory(store, {.Read_User, .Write_User, .Execute_User}) == nil) {return}
-	journal := fmt.tprintf("%s/journal", store)
-	if !testing.expect(t, os.write_entire_file(journal, []u8{}, {.Read_User, .Write_User}) == nil) {return}
+	defer testing.expect(t, os.remove_all(home) == nil)
+	if !testing.expect(t, len(home) + len(SESSION_FIXTURE_CHILD) + len(SESSION_FIXTURE_RUNS) +
+		len("/1/0000000000000001/journal") < posix.PATH_MAX, "longest fixture path must fit PATH_MAX") {return}
 
-	// An empty journal names no workflow and cannot be read.
-	row := `{"sessionId":"1","workflowId":null,"status":"unreadable"`
-	table := "SESSION\tWORKFLOW\tSTATUS\n1\t-\tUnreadable\n"
+	runs := [?]Session_Fixture_Run{
+		{1, "1", "0000000000000001", "unreadable",
+			`{"sessionId":"1","workflowId":null,"status":"unreadable","version":null,"store":"`},
+		{2, "2", "", "not_recorded",
+			`{"sessionId":"2","workflowId":null,"status":"not_recorded","version":null,"store":"`},
+		{3, "3", "0000000000000003", "unreadable",
+			`{"sessionId":"3","workflowId":null,"status":"unreadable","version":null,"store":"`},
+	}
+	expected, captured: [SESSION_FIXTURE_REPORT_CAP]byte
+	if !session_fixture_reserve(t, home, runs[0]) {return}
+	session_fixture_tree(t, home, runs[:1])
+	table :: "SESSION\tWORKFLOW\tSTATUS\n1\t-\tUnreadable\n"
 	Case :: struct {args: []string, want: string}
-	cases := [?]Case {
+	for c in ([?]Case{
 		{{"list"}, table},
 		{{"latest"}, table},
-		{{"list", "--output", "json"}, fmt.tprintf("[%s}]\n", row)},
-		{{"latest", "--output", "json"}, fmt.tprintf("%s}\n", row)},
-		{{"show", "1"}, fmt.tprintf("run: 1\nworkflow: -\nversion: -\nstatus: unreadable\nstore: %s\n", run_path)},
-		{{"show", "1", "--output", "json"}, fmt.tprintf("%s,\"version\":null,\"store\":\"%s\"}}\n", row, run_path)},
+		{{"list", "--output", "json"}, `[{"sessionId":"1","workflowId":null,"status":"unreadable"}]` + "\n"},
+		{{"latest", "--output", "json"}, `{"sessionId":"1","workflowId":null,"status":"unreadable"}` + "\n"},
+	}) {
+		session_fixture_report(t, home, c.args, c.want, sweep = true)
 	}
-	for c in cases {
-		grown := 0
-		for fail in 1 ..= 32 {
-			r := Report_Record{fail = fail}
-			context.user_ptr = &r
-			code := default_session_at(home, c.args, {builder = {refuse_nth, &r}, sink = record_sink})
-			if r.refused {
-				testing.expectf(t, code == 1 && r.sends == 0, "%v allocation %d: exit %d, %d sends", c.args, fail, code, r.sends)
-				grown = fail
-				continue
-			}
-			testing.expect_value(t, code, 0)
-			testing.expect_value(t, r.sends, 1)
-			testing.expect_value(t, string(r.text[:r.n]), c.want)
-			break
-		}
-		// The first allocation and at least one later growth were refused.
-		testing.expectf(t, grown >= 2, "%v: only %d allocations", c.args, grown)
-	}
+	session_fixture_show(t, home, runs[0], expected[:], captured[:], text = true, sweep = true)
+	session_fixture_show(t, home, runs[0], expected[:], captured[:], sweep = true)
 	r := Report_Record{broken_sink = true}
-	context.user_ptr = &r
-	testing.expect_value(t, default_session_at(home, {"list"}, {sink = record_sink}), 1)
+	testing.expect_value(t, session_fixture_call(home, {"list"}, {sink = record_sink}, &r), 1)
+	session_fixture_tree(t, home, runs[:1])
+
+	for run in runs[1:] {
+		if !session_fixture_reserve(t, home, run) {return}
+	}
+	session_fixture_tree(t, home, runs[:])
+	for run in runs {
+		session_fixture_show(t, home, run, expected[:], captured[:])
+	}
+	session_fixture_pages(t, home)
+	session_fixture_tree(t, home, runs[:])
+
+	child_buf: [posix.PATH_MAX]byte
+	child := session_fixture_bytes(t, child_buf[:], home, SESSION_FIXTURE_CHILD)
+	if child == "" || !testing.expect(t, os.make_directory(child, {.Read_User, .Write_User, .Execute_User}) == nil, child) {
+		return
+	}
+	if !session_fixture_reserve(t, child, runs[0]) {return}
+	session_fixture_tree(t, child, runs[:1])
+	session_fixture_show(t, child, runs[0], expected[:], captured[:], escaped_child = true)
+	session_fixture_show(t, child, runs[0], expected[:], captured[:], text = true)
+	session_fixture_tree(t, child, runs[:1])
 }
 
 // A node report is sent once and whole, or not at all. The private folder has no
