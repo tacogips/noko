@@ -17,6 +17,7 @@ import tempfile
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / "tests/terminal_input"
@@ -56,7 +57,7 @@ def require(ok, detail):
         sys.exit(f"terminal input: {detail}")
 
 
-def replay_manifest(report):
+def replay_manifest(report, faults):
     try:
         data = json.loads(report.read_text())
     except (OSError, ValueError) as error:
@@ -78,7 +79,7 @@ def replay_manifest(report):
     archive = Path("vendor/hako/lib/libhako_sqlite.a")
     require((ROOT / archive).is_file(), f"missing replay link input {archive}")
     paths.add(archive)
-    required = {Path("odin") / file for _, file, *_ in MUTANTS}
+    required = {Path("odin") / file for _, file, *_ in MUTANTS} if faults else set()
     required.add(HERE.relative_to(ROOT) / "replay/main.odin")
     require(required <= paths, f"missing replay dependencies: {sorted(required - paths)}")
     return paths
@@ -105,6 +106,10 @@ def mutation_source(tree, paths, relative):
 
 
 def main():
+    faults = fault_controls.wanted("verify:terminal-input", [
+        ("false theorem", PROOF, "end TerminalInput"),
+        *((name, ROOT / "odin" / file, old) for name, file, old, *_ in MUTANTS),
+    ])
     os.chdir(ROOT)
     scratch = os.environ.get("RAVEN_RUN_DIR")
     require(scratch, "run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -155,10 +160,11 @@ def main():
         require(re.search(r"\b" + word + r"\b", code) is None, f"proof uses {word}")
     text = run("lean", [ROOT / ".raven/raven", "lean", "prove", PROOF])
     require("warning" not in text.lower() and "sorryAx" not in text, "the proof is not clean")
-    broken = work / "TerminalInputFalse.lean"
-    broken.write_text(proof.replace("end TerminalInput", "example : fits 256 1 = true := by decide\n\nend TerminalInput"))
-    text = run("lean-false", [ROOT / ".raven/raven", "lean", "prove", broken], expect_fail=True)
-    require("decide" in text, f"the false statement failed for another reason\n{text}")
+    if faults:
+        broken = work / "TerminalInputFalse.lean"
+        broken.write_text(proof.replace("end TerminalInput", "example : fits 256 1 = true := by decide\n\nend TerminalInput"))
+        text = run("lean-false", [ROOT / ".raven/raven", "lean", "prove", broken], expect_fail=True)
+        require("decide" in text, f"the false statement failed for another reason\n{text}")
 
     # Public consumer with checked memory in both modes.
     for mode in check_modes.select(("-debug", "-o:speed")):
@@ -190,12 +196,12 @@ def main():
     report = work / "replay-dependencies.json"
     run("replay-build", ["odin", "build", HERE / "replay", "-vet", vet, check_modes.tool(),
                          f"-out:{clean}", "-export-dependencies:json", f"-export-dependencies-file:{report}"])
-    paths = replay_manifest(report)
+    paths = replay_manifest(report, faults)
     text = run("replay-clean", [clean, *witnesses, *seeded])
     require(f"Replayed {len(witnesses) + len(seeded)} traces" in text, "replay count changed")
 
     # Each mutant changes one production decision in a private copy.
-    for name, file, old, new, witness, field, step, action in MUTANTS:
+    for name, file, old, new, witness, field, step, action in MUTANTS if faults else ():
         tree = work / ("mutant-" + name)
         stage_replay(tree, paths)
         source = mutation_source(tree, paths, Path("odin") / file)
@@ -229,8 +235,12 @@ def main():
         plain.append((private / "plain.txt").read_bytes())
     if len(plain) > 1:
         require(plain[0] == plain[1], "plain output differs between modes")
-    print(f"terminal input: {CONSUMER_TESTS} consumer tests per mode, {len(witnesses)} witnesses, "
-          f"{len(seeded)} seeded traces, {len(MUTANTS)} mutants rejected, 8 PTY cases per mode")
+    if faults:
+        print(f"terminal input: {CONSUMER_TESTS} consumer tests per mode, {len(witnesses)} witnesses, "
+              f"{len(seeded)} seeded traces, {len(MUTANTS)} mutants rejected, 8 PTY cases per mode")
+    else:
+        print(f"terminal input: {CONSUMER_TESTS} consumer tests per mode, {len(witnesses)} witnesses, "
+              f"{len(seeded)} seeded traces, 8 PTY cases per mode")
 
 
 main()

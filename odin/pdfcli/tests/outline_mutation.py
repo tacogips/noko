@@ -14,7 +14,13 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import fault_controls  # noqa: E402
+
 work = Path(sys.argv[1])
+faults = fault_controls.wanted("verify:pdf-outline", [
+    ("page-minus-one", "odin/pdfcli/outline_replay/main.odin", "#config(OUTLINE_SEED_DEFECT,"),
+])
 trace_path = work / "first_page_run.itf.json"
 trace = json.loads(trace_path.read_text())
 
@@ -28,10 +34,11 @@ code, output = replay("outline-replay", trace_path)
 if code != 0:
     sys.exit(f"The clean replay must accept first_page_run (exit {code})\n{output}")
 
-code, output = replay("outline-replay-seeded", trace_path)
-if code != 1 or "STATE_MISMATCH" not in output:
-    sys.exit(f"The seeded page-minus-one defect must be rejected (exit {code})\n{output}")
-print("Seeded page-minus-one defect rejected")
+if faults:
+    code, output = replay("outline-replay-seeded", trace_path)
+    if code != 1 or "STATE_MISMATCH" not in output:
+        sys.exit(f"The seeded page-minus-one defect must be rejected (exit {code})\n{output}")
+    print("Seeded page-minus-one defect rejected")
 
 final = trace["states"][-1]
 first = final["rows"][0]

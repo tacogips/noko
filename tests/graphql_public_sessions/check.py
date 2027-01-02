@@ -16,6 +16,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
@@ -66,6 +67,11 @@ TESTS = {
 
 
 def main():
+    faults = fault_controls.wanted("verify:graphql-public-sessions", [
+        *fault_controls.defines("PUBLIC_SESSIONS_MUTANT", (name for name, *_ in MUTANTS), f"{PKG}/replay"),
+        *((f"Lean {name} edit {index}", PROOF, old)
+          for name, edits in CONTROLS.items() for index, (old, _) in enumerate(edits, 1)),
+    ])
     if not os.environ.get("RAVEN_RUN_DIR"):
         sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
     os.chdir(ROOT)
@@ -111,7 +117,7 @@ def main():
         if re.search(rf"\b{hole}\b", code):
             sys.exit(f"proof mentions {hole}")
     run("lean", [".raven/raven", "lean", "prove", PROOF])
-    for name, edits in CONTROLS.items():
+    for name, edits in CONTROLS.items() if faults else ():
         changed = proof
         for old, new in edits:
             if changed.count(old) != 1:
@@ -147,7 +153,7 @@ def main():
         sys.exit("no random traces")
     for trace in [*witnesses, *sampled]:
         run(f"replay-{trace.name.split('.')[0]}", [replay, trace])
-    for mutant, witness, field in MUTANTS:
+    for mutant, witness, field in MUTANTS if faults else ():
         exe = work / f"replay-{mutant}"
         run(f"mutant-build-{mutant}", ["odin", "build", f"{PKG}/replay", *check_modes.plain(), SERIAL,
                                        f"-define:PUBLIC_SESSIONS_MUTANT={mutant}", f"-out:{exe}"])

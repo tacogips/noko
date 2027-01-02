@@ -28,6 +28,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "tests" / "graphql_work_control"))
 from noko_simulation import run_dir  # noqa: E402
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 import refusal  # noqa: E402
 sys.path.insert(0, str(ROOT / "tests"))
 import transcripts  # noqa: E402
@@ -170,32 +171,35 @@ def oracle():
         print(f"ran  oracle: {len(accepted)} accepted and {len(refused)} refused cases", flush=True)
 
 
-def eventstore():
+def eventstore(faults):
     names = [f"eventstore.{N1}", f"eventstore.{ALIAS_RETRY}"]
     for mode in check_modes.select(("none", "speed")):
         store = PRIVATE / f"store-{mode}"
         store.mkdir(mode=0o700)
         os.chmod(store, 0o700)
         passes(f"eventstore-{mode}", 2, "odin/eventstore", names, f"-o:{mode}", f"-define:EVENTSTORE_TEST_ROOT={store}")
-    store = PRIVATE / "store-control"
-    store.mkdir(mode=0o700)
-    os.chmod(store, 0o700)
-    rejects("eventstore-control", "odin/eventstore", [f"eventstore.{N1}"], [N1], [N1],
-            f"-define:EVENTSTORE_TEST_ROOT={store}", "-define:EVENTSTORE_HOOK_MUTANT=relay_any_source")
+    if faults:
+        store = PRIVATE / "store-control"
+        store.mkdir(mode=0o700)
+        os.chmod(store, 0o700)
+        rejects("eventstore-control", "odin/eventstore", [f"eventstore.{N1}"], [N1], [N1],
+                f"-define:EVENTSTORE_TEST_ROOT={store}", "-define:EVENTSTORE_HOOK_MUTANT=relay_any_source")
 
 
-def hookintake():
+def hookintake(faults):
     for mode in check_modes.select(("none", "speed")):
         passes(f"hookintake-{mode}", HOOKINTAKE_TESTS, "odin/hookintake", None, f"-o:{mode}")
-    rejects("hookintake-control", "odin/hookintake", [f"hookintake.{N2}"], [N2], [N2, N3_TEXT],
-            "-define:HOOKINTAKE_MUTANT=keep_listener")
+    if faults:
+        rejects("hookintake-control", "odin/hookintake", [f"hookintake.{N2}"], [N2], [N2, N3_TEXT],
+                "-define:HOOKINTAKE_MUTANT=keep_listener")
 
 
-def topiccli():
+def topiccli(faults):
     names = [f"topiccli.{n}" for n in N4]
     for mode in check_modes.select(("none", "speed")):
         passes(f"topiccli-{mode}", len(names), "odin/topiccli", names, f"-o:{mode}")
-    rejects("topiccli-control", "odin/topiccli", names, N4, N4, "-define:TOPICCLI_MUTANT=local_list_unbound")
+    if faults:
+        rejects("topiccli-control", "odin/topiccli", names, N4, N4, "-define:TOPICCLI_MUTANT=local_list_unbound")
 
 
 def connector_faults():
@@ -271,10 +275,15 @@ def guarded(step):
 
 
 def main():
+    faults = fault_controls.wanted("verify:known-faults-runtime", [
+        *fault_controls.defines("EVENTSTORE_HOOK_MUTANT", ("relay_any_source",), "odin/eventstore"),
+        *fault_controls.defines("HOOKINTAKE_MUTANT", ("keep_listener",), "odin/hookintake"),
+        *fault_controls.defines("TOPICCLI_MUTANT", ("local_list_unbound",), "odin/topiccli"),
+    ])
     transcripts.unit_controls(require)
     check_modes.release()  # refuses a bad ODIN_CHECK_RELEASE before anything runs
     require(check_modes.noko().is_file(), f"missing {check_modes.noko()}")
-    steps = [oracle, eventstore, hookintake, topiccli, connector_faults, work_control_native, work_control,
+    steps = [oracle, lambda: eventstore(faults), lambda: hookintake(faults), lambda: topiccli(faults), connector_faults, work_control_native, work_control,
              loop_views, hook_process, topic_list]
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
         list(pool.map(guarded, steps))

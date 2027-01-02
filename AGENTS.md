@@ -22,6 +22,12 @@ Use `odin check` alone whenever a build is unnecessary. Use it for type checking
 Checks compile with `-o:none`. Only `ODIN_CHECK_RELEASE=1` (`mise run test:release`) adds `-o:speed`.
 Take modes from `scripts/check_modes.py` or `scripts/check-modes.sh`. `mise run verify:check-modes` enforces this.
 
+Injected faults prove that a check can fail. An ordinary run leaves them out and says so. Run the
+task with `ODIN_CHECK_CONTROLS=1` when you changed that check, its model or a line that its
+controls replace. Run `mise run test:controls` (or `test:release`, which includes it) before a
+release. Never delete a control. Gate them with `scripts/fault_controls.py`. Tests that refuse bad
+input always run. `mise run verify:check-modes` enforces this.
+
 ## When to verify
 
 Check the idea early and the whole project once. Do not run the complete
@@ -106,7 +112,8 @@ Noko does not meet this yet. `docs/migration/raven-owner-plan.md` has the order 
   starts one to prove its own change, and it leaves no process behind.
 - Derive test names and counts from source. Avoid fixed counts that need
   updating whenever a test is added.
-- Run the complete test of a joined branch before the next branch is joined.
+- Run the complete test of a joined branch before the next branch is joined. A
+  running test is not clean because its log shows no failure yet.
 - Report whole-test failures as they happen. A clean verdict requires a
   successful exit and a complete log. Keep the actual exit status and complete
   log with the evidence. Count `exited with status` lines in the final mise

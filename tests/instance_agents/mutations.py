@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 sys.path.append(str(ROOT / "tests"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 import clean_tests  # noqa: E402
 import verdicts  # noqa: E402
 verdicts.refuse_optimized()
@@ -97,6 +98,11 @@ def one(mutant):
 
 
 def main():
+    if not fault_controls.wanted("verify:instance-agents", [
+        (f"{label} {index}", file, old) for label, edits, _ in MUTANTS
+        for index, (file, old, _) in enumerate(edits)
+        ]):
+        return
     WORK.mkdir(parents=True, exist_ok=True)
     if any(WORK.iterdir()):
         sys.exit(f"scratch is not empty: {WORK}")

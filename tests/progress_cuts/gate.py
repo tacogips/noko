@@ -14,6 +14,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / 'tests' / 'progress_cuts'
@@ -76,6 +77,9 @@ def watch_budget_replay(run, note, work):
 
 
 def main():
+    faults = fault_controls.wanted("verify:progress-cuts", [
+        (name, ROOT / "odin" / package / filename, old) for name, package, filename, old, *_ in CONTROLS
+    ])
     os.chdir(ROOT)
     if not os.environ.get('RAVEN_RUN_DIR'):
         os.execv('.raven/raven', ['.raven/raven', 'builds', 'run', '--',
@@ -146,7 +150,7 @@ def main():
             for line in r.stdout.splitlines()[:30]:
                 print(f'FAIL: replay {mode}: exit {r.returncode}: {line}', flush=True)
 
-    for name, package, filename, anchor, mutant, trace, step, action, fields in CONTROLS:
+    for name, package, filename, anchor, mutant, trace, step, action, fields in CONTROLS if faults else ():
         tree = work / f'tree-{name}'
         # A full copy keeps every sibling import on the mutated tree.
         shutil.copytree(ROOT / 'odin', tree / 'odin', symlinks=True)

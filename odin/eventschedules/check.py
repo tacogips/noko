@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -36,6 +37,10 @@ CHILD_ENV = dict(os.environ, TMPDIR=str(SCRATCH), TMP=str(SCRATCH), TEMP=str(SCR
 ATTR = "-custom-attribute:raven_checked,raven_wrap"
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 FAILURES = []
+MUTANTS = ["inclusive_now", "exclusive_horizon", "wrong_day_logic", "reordered_rows", "wrong_id", "stale_acceptance",
+           "false_sync_success"]
+faults = fault_controls.wanted("verify:event-schedules", fault_controls.defines(
+    "SCHEDULES_MUTANT", MUTANTS, 'odin/eventschedules', 'odin/schedulefire'))
 COUNTER = [0]
 
 
@@ -149,8 +154,6 @@ if ok:
         simulated = simulation_dir(ROOT, text)
     except (ValueError, OSError) as exc:
         require(False, f"simulation validation: {exc}")
-MUTANTS = ["inclusive_now", "exclusive_horizon", "wrong_day_logic", "reordered_rows", "wrong_id", "stale_acceptance",
-           "false_sync_success"]
 VET = ["-vet", "-vet-packages:main,eventschedules", ATTR]
 exe = RUN / "replay"
 built, _ = run("replay-build", ["odin", "build", "odin/eventschedules/replay", *check_modes.plain(), *VET, f"-out:{exe}"])
@@ -158,13 +161,14 @@ if built:
     named = [traces / f"{n}_run.itf.json" for n in NAMED]
     if require(all(p.is_file() for p in named), "a named trace is missing"):
         run("replay-named", [exe, *named])
-        for m in MUTANTS:
+        for m in MUTANTS if faults else ():
             mexe = RUN / f"replay-{m}"
             mb, _ = run(f"mutant-build-{m}", ["odin", "build", "odin/eventschedules/replay", *check_modes.plain(), *VET,
                                               f"-define:SCHEDULES_MUTANT={m}", f"-out:{mexe}"])
             if mb:
                 run(f"mutant-rejected-{m}", [mexe, *named], expect=(1,))
-        run("replay-restored", [exe, *named])
+        if faults:
+            run("replay-restored", [exe, *named])
     if simulated:
         files = sorted(simulated.glob("*.itf.json"))
         require(len(files) == 100, f"expected 100 simulated traces, found {len(files)}")

@@ -22,22 +22,27 @@ mkdir "$work/traces"
 python -B scripts/migration/formal.py quint test odin/pkgpublish/model.qnt --main=model --match='Test$' --backend rust --seed=12345 --out-itf "$work/traces/{test}.itf.json"
 vetted=pkgview,pkgcli,pkgarchive,pkgindex,pkgregistry,pkgpublish,pkgpublish_local
 odin build odin/pkgpublish/replay $check_plain -vet -vet-packages:main,pkgpublish -out:"$work/replay"
-for mutant in dirty stale; do
-  odin build odin/pkgpublish/replay $check_plain -vet -vet-packages:pkgpublish -define:PUBLISH_MUTANT="$mutant" -out:"$work/replay-$mutant"
-done
+python -B scripts/fault_controls.py verify:package-publish define PUBLISH_MUTANT odin/pkgpublish dirty stale
+if [ -n "$check_controls" ]; then
+  for mutant in dirty stale; do
+    odin build odin/pkgpublish/replay $check_plain -vet -vet-packages:pkgpublish -define:PUBLISH_MUTANT="$mutant" -out:"$work/replay-$mutant"
+  done
+fi
 for name in success dryRun dryRunPr deferredPr prBaseOnly dirtyCheckout staleSource missingConfirm packageIdMismatch destinationExists interruptedStage; do
   test -s "$work/traces/${name}Test.itf.json"
   "$work/replay" "$work/traces/${name}Test.itf.json"
 done
-for pair in dirty:dirtyCheckout stale:staleSource; do
-  mutant=${pair%:*}
-  code=0
-  "$work/replay-$mutant" "$work/traces/${pair#*:}Test.itf.json" > "$work/$mutant.log" 2>&1 || code=$?
-  cat "$work/$mutant.log"
-  test "$code" -eq 1
-  grep -q STATE_MISMATCH "$work/$mutant.log"
-  grep -q outcome "$work/$mutant.log"
-done
+if [ -n "$check_controls" ]; then
+  for pair in dirty:dirtyCheckout stale:staleSource; do
+    mutant=${pair%:*}
+    code=0
+    "$work/replay-$mutant" "$work/traces/${pair#*:}Test.itf.json" > "$work/$mutant.log" 2>&1 || code=$?
+    cat "$work/$mutant.log"
+    test "$code" -eq 1
+    grep -q STATE_MISMATCH "$work/$mutant.log"
+    grep -q outcome "$work/$mutant.log"
+  done
+fi
 
 for mode in $check_modes; do
   mkdir "$work/$mode"

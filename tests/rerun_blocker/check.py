@@ -22,6 +22,7 @@ from model_check import make_gate  # noqa: E402
 from noko_simulation import simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 SCRATCH, run, require, FAILURES = make_gate(ROOT, "rerun-blocker")
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
@@ -101,6 +102,8 @@ def native():
 
 
 def model():
+    faults = fault_controls.wanted("verify:rerun-blocker", fault_controls.defines(
+        "RB_MUTANT", (row[0] for row in MUTANTS), "tests/rerun_blocker/replay"))
     traces = private_dir("traces-")
     run("quint-check", [".raven/raven", "quint", "check", SPEC])
     run("quint-named", ["quint", "test", SPEC, "--match", "_run$", "--backend", "rust", f"--seed={SEED}",
@@ -123,7 +126,7 @@ def model():
             run("replay-simulated", [exe, *files])
         except (ValueError, OSError) as exc:
             require(False, f"simulation validation: {exc}")
-    for name, witness, field in MUTANTS:
+    for name, witness, field in MUTANTS if faults else ():
         mutant = SCRATCH / f"replay-{name}"
         built, _ = run(f"mutant-build-{name}", [*replay, f"-define:RB_MUTANT={name}", f"-out:{mutant}"])
         if not built:
@@ -133,7 +136,8 @@ def model():
             if rejected:
                 require("STATE_MISMATCH" in out and f"field {field}: expected" in out,
                         f"mutant {name} was rejected but not at field {field}")
-    run("replay-restored", [exe, *named.values(), retained])
+    if faults:
+        run("replay-restored", [exe, *named.values(), retained])
 
 
 def processes():

@@ -7,6 +7,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 SOURCE = Path(__file__).resolve().parents[1]
 ROOT = SOURCE.parents[1]
@@ -58,6 +59,9 @@ def main(directory):
          "if s.depth == 0 {return}", "if s.depth == 0 {s.code = .None; return}",
          "result", "syntax", "missingParent"),
     ]
+    faults = fault_controls.wanted("test:flowplan", [
+        (name, SOURCE / rel, old) for name, _, rel, old, *_ in cases
+    ])
     traces = witnesses(directory)
     work = Path(tempfile.mkdtemp(dir=ROOT / ".raven", prefix="flowplan-controls."))
     print("evidence", work, flush=True)
@@ -77,6 +81,10 @@ def main(directory):
     originals[tape] = (SOURCE / tape).read_bytes()
     for rel, payload in originals.items():
         (base / rel).write_bytes(payload)
+    pristine_runner = work / "clean"
+    code, _ = run(["odin", "build", str(base / "replay"), *check_modes.plain(), "-vet", f"-out:{pristine_runner}"],
+                  work / "clean.build.log")
+    require(code == 0, "flowplan baseline did not build")
     for name, key, rel, old, new, field, expected, actual in cases:
         trace = traces[key]
         witness = work / (name + ".itf.json")
@@ -86,13 +94,18 @@ def main(directory):
         path = base / rel
         original = originals[Path(rel)].decode()
         require(original.count(old) == 1, f"changed mutation anchor {name}")
-        for stage in ("original", "mutant", "restored"):
-            path.write_text(original.replace(old, new) if stage == "mutant" else original)
+        for stage in ("original", "mutant", "restored") if faults else ("original",):
+            if faults and stage == "mutant":
+                path.write_text(original.replace(old, new))
+            else:
+                path.write_text(original)
             prefix = name + "-" + stage
-            runner = work / prefix
-            code, _ = run(["odin", "build", str(base / "replay"), *check_modes.plain(), "-vet", "-out:" + str(runner)],
-                          work / (prefix + ".build.log"))
-            require(code == 0, "build failed " + prefix)
+            runner = pristine_runner
+            if stage != "original":
+                runner = work / prefix
+                code, _ = run(["odin", "build", str(base / "replay"), *check_modes.plain(), "-vet", "-out:" + str(runner)],
+                              work / (prefix + ".build.log"))
+                require(code == 0, "build failed " + prefix)
             code, output = run([str(runner), str(witness)], work / (prefix + ".log"))
             if stage == "mutant":
                 marker = f"step {index} action {action} kind STATE_MISMATCH"

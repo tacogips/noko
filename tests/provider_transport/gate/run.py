@@ -30,6 +30,7 @@ import evidence  # noqa: E402
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 VET = "-vet"
 NOKO_VET = "-vet-packages:main,aicli,httpturns,pdfcli,flowgraph,flowapi,flowrun,operator"
@@ -61,10 +62,12 @@ def deps(g, name, entry, *rules, expect=None, defines=()):
     g.run(name, argv, expect_fail=expect)
 
 
-def required_results():
+def required_results(*, faults=True):
     """What every selected mode must have recorded. A step that was skipped because
     an earlier one failed then fails under its own name."""
-    names = ["control/trace-build", "control/trace-marker-seen", "slot/traces", "control/slot-production-mutant"]
+    names = ["control/trace-build", "control/trace-marker-seen", "slot/traces"]
+    if faults:
+        names.append("control/slot-production-mutant")
     for mode in MODES:
         names += [f"native/build-{mode}", f"native/test-{mode}", f"consumer/public-build-{mode}", f"consumer/public-run-{mode}", f"cli/build-{mode}",
                   f"native/linkage-noko-{mode}", f"native/linkage-public-{mode}"]
@@ -140,23 +143,24 @@ def native_tests(g, work, traces):
             g.run(f"native/test-{mode}", [out], check=native_evidence)
 
 
-def proofs(g, work):
+def proofs(g, work, faults):
     g.run("proof/lean", [RAVEN, "lean", "prove", PT / "Session.lean"], check=lambda t: "; ".join(evidence.lean_problems(t)))
     g.run("proof/quint-typecheck", [RAVEN, "quint", "check", PT / "Session.qnt"])
     g.run("proof/quint-simulate", [RAVEN, "quint", "simulate", PT / "Session.qnt", "safe", "200", str(evidence.STEPS), "12345"])
-    # Controls on private copies. A sorry and a false invariant must be refused.
-    ctl = work / "control"
-    ctl.mkdir()
-    lean = (PT / "Session.lean").read_text() + "\ntheorem ProviderTransport.gate_control : (1 : Nat) = 2 := by sorry\n"
-    (ctl / "Session.lean").write_text(lean)
-    g.run("control/lean-sorry", [RAVEN, "lean", "prove", ctl / "Session.lean"], expect_fail=["sorry"])
-    qnt = (PT / "Session.qnt").read_text().rstrip()
-    if not qnt.endswith("}"):
-        g.fail("control/quint-false-invariant", "Session.qnt does not end with its module brace")
-        return
-    (ctl / "Session.qnt").write_text(qnt[:-1] + "\n  val gate_broken = false\n}\n")
-    g.run("control/quint-false-invariant", [RAVEN, "quint", "simulate", ctl / "Session.qnt", "gate_broken", "5", "5", "1"], expect_fail=["gate_broken"])
-    close_guard(g, ctl)
+    close_guard(g, work / "control", faults)
+    if faults:
+        # Controls on private copies. A sorry and a false invariant must be refused.
+        ctl = work / "control"
+        ctl.mkdir(exist_ok=True)
+        lean = (PT / "Session.lean").read_text() + "\ntheorem ProviderTransport.gate_control : (1 : Nat) = 2 := by sorry\n"
+        (ctl / "Session.lean").write_text(lean)
+        g.run("control/lean-sorry", [RAVEN, "lean", "prove", ctl / "Session.lean"], expect_fail=["sorry"])
+        qnt = (PT / "Session.qnt").read_text().rstrip()
+        if not qnt.endswith("}"):
+            g.fail("control/quint-false-invariant", "Session.qnt does not end with its module brace")
+            return
+        (ctl / "Session.qnt").write_text(qnt[:-1] + "\n  val gate_broken = false\n}\n")
+        g.run("control/quint-false-invariant", [RAVEN, "quint", "simulate", ctl / "Session.qnt", "gate_broken", "5", "5", "1"], expect_fail=["gate_broken"])
 
 
 def directed_run(model, name):
@@ -167,20 +171,21 @@ def one_passed(text):
     return "" if "1 passing" in text else "the directed run did not execute"
 
 
-def close_guard(g, ctl):
+def close_guard(g, ctl, faults):
     """The client close guard at init and after the hand-out, and without it."""
     model = PT / "Session.qnt"
     g.run("proof/close-after-handout", directed_run(model, "close_after_handout_guard"), check=one_passed)
     g.run("proof/close-before-handout-refused", directed_run(model, "close_before_handout_guard"),
           expect_fail=["close_before_handout_guard"])
-    text = model.read_text()
-    if text.count(CLOSE_GUARD) != 1:
-        g.fail("control/close-guard-removed", "the guard is not declared exactly once")
-        return
-    copy = ctl / "close-guard" / "Session.qnt"
-    copy.parent.mkdir()
-    copy.write_text(text.replace(CLOSE_GUARD, "action clientClose = all { closeConn }"))
-    g.run("control/close-guard-removed", directed_run(copy, "close_before_handout_guard"), check=one_passed)
+    if faults:
+        text = model.read_text()
+        if text.count(CLOSE_GUARD) != 1:
+            g.fail("control/close-guard-removed", "the guard is not declared exactly once")
+            return
+        copy = ctl / "close-guard" / "Session.qnt"
+        copy.parent.mkdir(parents=True)
+        copy.write_text(text.replace(CLOSE_GUARD, "action clientClose = all { closeConn }"))
+        g.run("control/close-guard-removed", directed_run(copy, "close_before_handout_guard"), check=one_passed)
 
 
 CLOSE_GUARD = "action clientClose = all { m.handed, closeConn }"
@@ -242,11 +247,13 @@ def slot_controls(g, work, traces):
         g.run("control/slot-production-mutant", [binary, f"-tests:{SLOT_WITNESS_TEST}"], expect_fail=["witness mismatch"])
 
 
-def replay(g, work):
-    # Full defaults. No --baseline-only, no seed, trace, step or mode override.
+def replay(g, work, *, faults):
     out = work / "replay"
     out.mkdir()
-    ok, text = g.run("replay/full", [sys.executable, "-B", PT / "replay.py", "--work", out])
+    args = [sys.executable, "-B", PT / "replay.py", "--work", out]
+    if not faults:
+        args.append("--baseline-only")
+    _, text = g.run("replay/full", args)
     marker = "Logs and traces: "
     lines = [ln[len(marker):] for ln in text.splitlines() if ln.startswith(marker)]
     path = pathlib.Path(lines[0].strip()) / "report.json" if lines else None
@@ -254,7 +261,7 @@ def replay(g, work):
         g.fail("replay/report", "replay wrote no report.json")
         return
     report = json.loads(path.read_text())
-    problems = evidence.replay_report(report)
+    problems = evidence.replay_report(report, faults=faults)
     if problems:
         # The controls damage a passing report. On any other one they would
         # crash on missing entries or pass on problems that were already there.
@@ -262,8 +269,8 @@ def replay(g, work):
         g.fail("control/replay-report", "cannot run report negative controls on an incomplete or failing replay report")
         return
     g.ok("replay/report", f"modes {sorted(report['modes'])}")
-    for damaged, text_wanted in evidence.damaged_reports(report):
-        found = evidence.replay_report(damaged)
+    for damaged, text_wanted in evidence.damaged_reports(report, faults=faults):
+        found = evidence.replay_report(damaged, faults=faults)
         name = "control/replay-report-" + text_wanted.replace(" ", "-")
         if any(text_wanted in p for p in found):
             g.ok(name, "rejected: " + "; ".join(found))
@@ -360,6 +367,13 @@ def cli_env(env):
 
 
 def main():
+    faults = fault_controls.wanted("verify:provider-transport", [
+        ("false theorem", PT / "Session.lean", "end ProviderTransport"),
+        ("false invariant", PT / "Session.qnt", 'run release_mid_dial_refusedTest'),
+        ("close guard", PT / "Session.qnt", CLOSE_GUARD),
+        *((defect, PT / "SlotOwnership.qnt", f"pure val {defect} = false") for defect in SLOT_MODEL_DEFECTS),
+        ("retained mark", "odin/providertransport/launch_darwin.odin", SLOT_PRODUCTION_ANCHOR),
+    ])
     if sys.platform != "darwin":
         sys.exit("provider-transport gate: the Darwin adapter evidence needs Darwin")
     for tool in (RAVEN,):
@@ -384,15 +398,16 @@ def main():
     fixture_env = dict(env, HOME=str(scratch / "home"), MISE_TRUSTED_CONFIG_PATHS=trusted)
     print(f"scratch {scratch}\nwork {work}", flush=True)
     g = Gate(logs, env)
-    g.require(*required_results())
+    g.require(*required_results(faults=faults))
     try:
         static_steps(g)
         dependency_steps(g)
         traces = slot_model(g, work)
         native_tests(g, work, traces)
-        proofs(g, work)
-        slot_controls(g, work, traces)
-        replay(g, work)
+        proofs(g, work, faults)
+        if faults:
+            slot_controls(g, work, traces)
+        replay(g, work, faults=faults)
         loopback(g, work, fixture_env)
         launch(g, work, fixture_env)
         public = consumer_steps(g, work)

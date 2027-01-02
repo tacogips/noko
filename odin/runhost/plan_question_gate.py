@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT / "odin" / "runhost"))
 import wait_check as h  # stage, expect_failure, note, mirror and result log
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 PKG = ROOT / "odin" / "runhost"
 MODEL = PKG / "plan_questions.qnt"
@@ -63,10 +64,15 @@ MUTANTS = [
 ]
 
 
-def stage_lean():
+LEAN_ANCHOR = "if question && r.version = .legacy then .refused"
+
+
+def stage_lean(faults):
     ok = h.stage("lean-prove", [h.RAVEN, "lean", "prove", LEAN], env={"RAVEN_LEAN_SRC": str(ROOT)})
+    if not faults:
+        return ok
     text = LEAN.read_text()
-    anchor = "if question && r.version = .legacy then .refused"
+    anchor = LEAN_ANCHOR
     if text.count(anchor) != 1:
         return h.note("lean-mutant", False, "mutation anchor missing") and False
     for label, body in (("lean-mutant", text.replace(anchor, "if false then .refused")), ("lean-restored", text)):
@@ -196,15 +202,21 @@ def stage_private():
 
 
 def main():
+    faults = fault_controls.wanted("verify:cli-matrix", [
+        ("Lean decision", LEAN, LEAN_ANCHOR),
+        *((f"{name} edit {index}", ROOT / "odin" / file, old, count)
+          for name, _, _, edits in MUTANTS for index, (file, old, _, count) in enumerate(edits, 1)),
+    ])
     if not h.RAVEN.exists():
         print("missing pinned .raven/raven; run the noko:raven task first")
         return 1
     stage_private()
-    stage_lean()
+    stage_lean(faults)
     ok, directed, random = stage_quint()
     traces = [*directed.values(), *random]
     if ok and stage_replay(traces):
-        stage_mutants(directed, traces)
+        if faults:
+            stage_mutants(directed, traces)
     else:
         h.note("replay", False, "quint or pristine replay failed; mutation controls cannot run")
     failed = [r for r in h.results if not r[1]]

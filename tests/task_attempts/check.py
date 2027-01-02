@@ -14,6 +14,7 @@ import subprocess
 import sys
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 import native_tests  # noqa: E402
 
@@ -56,6 +57,11 @@ def need(cond, message):
 
 
 def main():
+    guard = "if f.now < f.expiry then .ok else .expired\n            else .notRunning"
+    faults = fault_controls.wanted("verify:task-attempts", [
+        ("Lean guard", PROOF, guard),
+        *((name, DECIDE, old, fault_controls.SOME) for name, (old, _) in MUTANTS.items()),
+    ])
     os.chdir(ROOT)
     need(bool(os.environ.get("RAVEN_RUN_DIR")), "run through .raven/raven builds run")
     work = Path(os.environ["RAVEN_RUN_DIR"]) / "task-attempts"
@@ -86,11 +92,11 @@ def main():
     for banned in ("sorry", "admit", "axiom", "native_decide"):
         need(re.search(r"\b" + banned + r"\b", text) is None, "proof uses " + banned)
     run("lean", [".raven/raven", "lean", "prove", PROOF])
-    guard = "if f.now < f.expiry then .ok else .expired\n            else .notRunning"
     need(text.count(guard) == 1, "the expiry guard of the proof moved")
-    weak = work / "Weak.lean"
-    weak.write_text(text.replace(guard, guard.replace("f.now < f.expiry", "f.now ≤ f.expiry")))
-    run("lean-weakened", [".raven/raven", "lean", "prove", weak], expect_fail=True)
+    if faults:
+        weak = work / "Weak.lean"
+        weak.write_text(text.replace(guard, guard.replace("f.now < f.expiry", "f.now ≤ f.expiry")))
+        run("lean-weakened", [".raven/raven", "lean", "prove", weak], expect_fail=True)
 
     binaries = native_tests.Binaries(work, run)
     for mode in check_modes.select(("none", "speed")):
@@ -160,7 +166,7 @@ def main():
         bad = diverges(replay, path, path.name)
         need(not bad, bad)
 
-    for name, (old, new) in MUTANTS.items():
+    for name, (old, new) in MUTANTS.items() if faults else ():
         tree = work / f"mutant-{name}"
         for package in ("odin/taskattempt", "odin/workboard", "tests/task_attempts/replay"):
             shutil.copytree(ROOT / package, tree / package, ignore=shutil.ignore_patterns("proofs", "store", "*_test.odin")
@@ -180,7 +186,7 @@ def main():
                               "-vet-packages:main,taskattempt,workboard,store,workcli", f"-o:{mode}", f"-out:{binary}"])
         binaries.append(binary)
     print(run("process", [sys.executable, "-B", "tests/task_attempts/process.py", work / "process", *binaries]))
-    print(f"task attempts passed: {len(directed)} directed and {len(seeded)} seeded traces, {len(MUTANTS)} mutants")
+    print(f"task attempts passed: {len(directed)} directed and {len(seeded)} seeded traces, {len(MUTANTS) if faults else 0} mutants")
 
 
 if __name__ == "__main__":

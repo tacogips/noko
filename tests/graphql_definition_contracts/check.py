@@ -19,6 +19,7 @@ from contextlib import ExitStack
 import sys
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path("tests/graphql_definition_contracts")
@@ -67,6 +68,8 @@ def unit():
 
 
 def model():
+    faults = fault_controls.wanted("verify:graphql-definition-contracts", fault_controls.defines(
+        "DEFINITION_MUTANT", ("missing_revision_check",), "odin/definitionedit"))
     spec = str(HERE / "Publication.qnt")
     witnesses = ["both_directions", "stale_aba", "exact_retry", "revocation", "retention", "full_history"]
     traces = RUN / "public-traces"
@@ -83,11 +86,12 @@ def model():
     run("public-replay-build", ["odin", "build", HERE / "replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("public-replay", [replay, *named])
     # Failure control. Without the revision check a stale ABA request publishes.
-    mutant = RUN / "public-replay-mutant"
-    run("public-mutant-build", ["odin", "build", HERE / "replay", *check_modes.plain(), "-define:DEFINITION_MUTANT=missing_revision_check",
-                                f"-out:{mutant}"])
-    out = run("public-mutant", [mutant, traces / "stale_aba_run.itf.json"], expect=(1,))
-    require("step=3 field=status" in out, "the revision mutant did not diverge on the stale request")
+    if faults:
+        mutant = RUN / "public-replay-mutant"
+        run("public-mutant-build", ["odin", "build", HERE / "replay", *check_modes.plain(), "-define:DEFINITION_MUTANT=missing_revision_check",
+                                    f"-out:{mutant}"])
+        out = run("public-mutant", [mutant, traces / "stale_aba_run.itf.json"], expect=(1,))
+        require("step=3 field=status" in out, "the revision mutant did not diverge on the stale request")
 
 
 # -- processes --------------------------------------------------------------

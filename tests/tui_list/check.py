@@ -20,6 +20,7 @@ import threading
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 HERE = ROOT / "tests/tui_list"
 PKG = ROOT / "odin/tuicontrol"
@@ -58,6 +59,9 @@ def load(name, path):
 
 
 def main():
+    faults = fault_controls.wanted("verify:tui-list", [
+        (name, ROOT / "odin" / file, old) for name, file, old, *_ in [*MODEL_MUTANTS, *(TEST_MUTANT,)]
+    ])
     os.chdir(ROOT)
     scratch = os.environ.get("RAVEN_RUN_DIR")
     require(scratch, "run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -113,15 +117,16 @@ def main():
                 "odin", "test", HERE / "consumer", "-vet", mode, "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                 "-define:ODIN_TEST_THREADS=1", f"-out:{work}/consumer{label}"])
             require(re.search(rf"Finished {CONSUMER_TESTS} tests", text), "consumer test count changed")
-        name, file, old, new, test = TEST_MUTANT
-        tree = copy_tree(name, "consumer", file, old, new)
-        binary = work / ("test-" + name)
-        run("mutant-build-" + name, [
-            "odin", "build", tree / "tests/tui_list/consumer", "-build-mode:test", check_modes.tool(),
-            "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", f"-define:ODIN_TEST_NAMES=consumer.{test}",
-            f"-out:{binary}"], cwd=tree)
-        text = run("mutant-" + name, [binary], expect_fail=True)
-        require(test in text, f"mutant {name} failed outside {test}\n{text}")
+        if faults:
+            name, file, old, new, test = TEST_MUTANT
+            tree = copy_tree(name, "consumer", file, old, new)
+            binary = work / ("test-" + name)
+            run("mutant-build-" + name, [
+                "odin", "build", tree / "tests/tui_list/consumer", "-build-mode:test", check_modes.tool(),
+                "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", f"-define:ODIN_TEST_NAMES=consumer.{test}",
+                f"-out:{binary}"], cwd=tree)
+            text = run("mutant-" + name, [binary], expect_fail=True)
+            require(test in text, f"mutant {name} failed outside {test}\n{text}")
 
     def model():
         run("quint-check", [ROOT / ".raven/raven", "quint", "check", MODEL])
@@ -144,7 +149,7 @@ def main():
                              check_modes.tool(), f"-out:{clean}"])
         text = run("replay-clean", [clean, *witnesses, *seeded])
         require(f"Replayed {len(witnesses) + len(seeded)} traces" in text, "replay count changed")
-        for name, file, old, new, witness, field, step, action in MODEL_MUTANTS:
+        for name, file, old, new, witness, field, step, action in MODEL_MUTANTS if faults else ():
             tree = copy_tree(name, "replay", file, old, new)
             binary = work / ("replay-" + name)
             run("mutant-build-" + name, ["odin", "build", tree / "tests/tui_list/replay", check_modes.tool(),
@@ -173,8 +178,12 @@ def main():
         parts = [pool.submit(part) for part in (consumer, model, cli)]
         for part in parts:
             part.result()
-    print(f"tui list: {CONSUMER_TESTS} consumer tests per mode, {WITNESSES} witnesses, {len(SEEDS)} seeded traces, "
-          f"{len(MODEL_MUTANTS) + 1} mutants rejected, {PTY_CASES} PTY cases per mode")
+    if faults:
+        print(f"tui list: {CONSUMER_TESTS} consumer tests per mode, {WITNESSES} witnesses, {len(SEEDS)} seeded traces, "
+              f"{len(MODEL_MUTANTS) + 1} mutants rejected, {PTY_CASES} PTY cases per mode")
+    else:
+        print(f"tui list: {CONSUMER_TESTS} consumer tests per mode, {WITNESSES} witnesses, {len(SEEDS)} seeded traces, "
+              f"{PTY_CASES} PTY cases per mode")
 
 
 if __name__ == "__main__":

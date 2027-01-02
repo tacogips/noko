@@ -1,6 +1,11 @@
 """Test-only driver instrumentation for workflow-call cancellation."""
 
 from contextlib import contextmanager
+from pathlib import Path
+import sys
+
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import fault_controls  # noqa: E402
 
 
 DRIVER = """#+build darwin
@@ -100,10 +105,8 @@ def instrument(tree):
         for name, old, new in EDITS:
             source = tree / name
             current = source.read_text()
-            if current.count(old) != 1:
-                raise ValueError(f"trace anchor must occur exactly once in {name}: {old!r}")
             originals.setdefault(source, current)
-            source.write_text(current.replace(old, new))
+            fault_controls.adapt(source, old, new)
         with driver.open("x") as output:
             created = True
             output.write(DRIVER)

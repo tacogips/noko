@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if len(sys.argv) != 3 or not all(os.path.isabs(a) for a in sys.argv[1:]):
     sys.exit("usage: mutants.py ABSOLUTE_SCRATCH_DIR ITF_LIST_FILE")
@@ -63,6 +64,10 @@ def run_replay(tree, tag):
            f"-out:{SCRATCH}/mutant-{tag}"]
     return subprocess.run(cmd, env=env, capture_output=True, text=True, cwd=tree)
 
+
+if not fault_controls.wanted("verify:root-result", [
+        (name, SRC, old) for name, old, _, _ in MUTANTS]):
+    sys.exit(0)
 
 SCRATCH.mkdir(parents=True, exist_ok=True)
 base = SCRATCH / "base"

@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -34,6 +35,11 @@ RUN.mkdir()
 ATTR = "-custom-attribute:raven_checked,raven_wrap"
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 FAILURES = []
+GUARD = 'authenticated and admitted and dispatches == 0 and readState == "Idle")'
+faults = fault_controls.wanted("verify:graphql-runtime", [
+    ("model dispatch guard", PKG / "runtimesession.qnt", GUARD),
+    ("second dispatch", PKG / "replay/main.odin", "#config(RS_MUTANT,"),
+])
 COUNTER = [0]
 
 
@@ -151,39 +157,40 @@ if built:
     run("replay-restored", [exe, traces / "success_run.itf.json"])
 
     # 6a. Off-by-one control on the replay: the mutated wrapper (dispatches < 2) must diverge.
-    mutant_exe = RUN / "replay-mutant"
-    mb, _ = run("replay-mutant-build", ["odin", "build", "odin/runtimesession/replay", *check_modes.plain(), "-vet", "-vet-packages:main,runtimesession",
-                                        ATTR, "-define:RS_MUTANT=true", f"-out:{mutant_exe}"])
-    if mb:
-        ok, out = run("replay-mutant-diverges", [mutant_exe, traces / "second_dispatch_run.itf.json"], expect=(1,))
-        require("STATE_MISMATCH" in out, "the off-by-one replay did not report a state mismatch")
+    if faults:
+        mutant_exe = RUN / "replay-mutant"
+        mb, _ = run("replay-mutant-build", ["odin", "build", "odin/runtimesession/replay", *check_modes.plain(), "-vet", "-vet-packages:main,runtimesession",
+                                            ATTR, "-define:RS_MUTANT=true", f"-out:{mutant_exe}"])
+        if mb:
+            ok, out = run("replay-mutant-diverges", [mutant_exe, traces / "second_dispatch_run.itf.json"], expect=(1,))
+            require("STATE_MISMATCH" in out, "the off-by-one replay did not report a state mismatch")
 
 # 6b. Off-by-one control on the model: dispatches < 2 must break `safe`.
-text = (PKG / "runtimesession.qnt").read_text()
-# Only the dispatch action guard is mutated. Its tail also requires an Idle read,
-# which alone forbids a second dispatch, so the seeded guard drops both terms.
-GUARD = 'authenticated and admitted and dispatches == 0 and readState == "Idle")'
-if require(text.count(GUARD) == 1, "the dispatch action guard is not unique in the model"):
-    mutant_dir = RUN / "mutant-model"
-    mutant_dir.mkdir()
-    mutant = text.replace(GUARD, "authenticated and admitted and dispatches < 2)")
-    # Random walks seldom reach the seven-step prefix before a dispatch, so the
-    # mutant copy (never the production model) starts after the first dispatch;
-    # the search must then find the second one itself.
-    seed_init = ("\n  action mutantInit: bool = init.then(prepare(true)).then(bind(true)).then(begin)"
-                 ".then(identify(true)).then(check(true)).then(dispatch)\n}")
-    head, sep, _ = mutant.rpartition("}")
-    require(bool(sep), "the model module has no closing brace")
-    (mutant_dir / "runtimesession.qnt").write_text(head + seed_init + "\n")
-    ok, out = run("quint-mutant-violates", ["quint", "run", mutant_dir / "runtimesession.qnt", "--init=mutantInit",
-                                            "--invariant=safe",
-                                            "--max-samples=2000", "--max-steps=40", "--seed=12345", "--backend", "rust"],
-                  expect=(1,))
-    require("violated" in out.lower() or "invariant" in out.lower(), "the mutant model run did not report a violation")
-    # A real safe-invariant counterexample reaches a second dispatch; syntax
-    # errors or timeouts carry no such state.
-    require(re.search(r"dispatches\W+2\b", out) is not None,
-            "the mutant counterexample does not contain a second dispatch")
+if faults:
+    text = (PKG / "runtimesession.qnt").read_text()
+    # Only the dispatch action guard is mutated. Its tail also requires an Idle read,
+    # which alone forbids a second dispatch, so the seeded guard drops both terms.
+    if require(text.count(GUARD) == 1, "the dispatch action guard is not unique in the model"):
+        mutant_dir = RUN / "mutant-model"
+        mutant_dir.mkdir()
+        mutant = text.replace(GUARD, "authenticated and admitted and dispatches < 2)")
+        # Random walks seldom reach the seven-step prefix before a dispatch, so the
+        # mutant copy (never the production model) starts after the first dispatch;
+        # the search must then find the second one itself.
+        seed_init = ("\n  action mutantInit: bool = init.then(prepare(true)).then(bind(true)).then(begin)"
+                     ".then(identify(true)).then(check(true)).then(dispatch)\n}")
+        head, sep, _ = mutant.rpartition("}")
+        require(bool(sep), "the model module has no closing brace")
+        (mutant_dir / "runtimesession.qnt").write_text(head + seed_init + "\n")
+        ok, out = run("quint-mutant-violates", ["quint", "run", mutant_dir / "runtimesession.qnt", "--init=mutantInit",
+                                                "--invariant=safe",
+                                                "--max-samples=2000", "--max-steps=40", "--seed=12345", "--backend", "rust"],
+                      expect=(1,))
+        require("violated" in out.lower() or "invariant" in out.lower(), "the mutant model run did not report a violation")
+        # A real safe-invariant counterexample reaches a second dispatch; syntax
+        # errors or timeouts carry no such state.
+        require(re.search(r"dispatches\W+2\b", out) is not None,
+                "the mutant counterexample does not contain a second dispatch")
 
 if FAILURES:
     print("\nFAILED:", *FAILURES, sep="\n  ")

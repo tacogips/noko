@@ -396,10 +396,10 @@ def fixture_host(c, *, check_only=False):
             (tree / name).symlink_to(root / name)
 
     target = command / "web_model_darwin.odin"
-    source = target.read_text()
+    import fault_controls
+
     anchor = "return web.process_main(args, webmodel.host(&owner))"
-    equal(source.count(anchor), 1, "scratch host factory replacement")
-    target.write_text(source.replace(anchor, "return web_fixture_main(args, webmodel.host(&owner))"))
+    fault_controls.adapt(target, anchor, "return web_fixture_main(args, webmodel.host(&owner))")
     helper = root / "tests/web_fetch/fixturetls/host.fixture"
     shutil.copyfile(helper, command / "web_fixture_darwin.odin")
 

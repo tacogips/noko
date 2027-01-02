@@ -13,6 +13,7 @@ from cases import base, checkpoint, mutation_reasons
 
 sys.path.insert(0, str(cases.ROOT / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 def each(reason, *names):
     return {name: reason for name in names}
@@ -50,7 +51,9 @@ def main():
     directory = Path(sys.argv[1]).resolve()
     directory.mkdir(parents=True, mode=0o700)
     checkpoint.predicate_controls()
-    names = ["", *MUTANTS, *CHECKPOINT_MUTANTS]
+    faults = fault_controls.wanted("verify:notion-write", fault_controls.defines(
+        "NOTION_MUTANT", [*MUTANTS, *CHECKPOINT_MUTANTS], "odin/connectors/notion"))
+    names = ["", *([*MUTANTS, *CHECKPOINT_MUTANTS] if faults else ())]
     with ThreadPoolExecutor(2) as pool:
         drivers = dict(zip(names, pool.map(lambda n: build(directory, n), names)))
 
@@ -60,18 +63,19 @@ def main():
 
     failed = run("", "clean-before")
     base.require(not failed, f"clean run failed: {failed}")
-    for name, expected in MUTANTS.items():
+    for name, expected in MUTANTS.items() if faults else ():
         failed = run(name, name)
         base.require(mutation_reasons.detected(expected, failed),
                      f"mutant {name} failed {mutation_reasons.causes(failed)}, expected {expected}: {failed}")
         print(f"mutant {name} failed {expected} only", flush=True)
-    failed = run("", "clean-after")
-    base.require(not failed, f"clean run failed: {failed}")
+    if faults:
+        failed = run("", "clean-after")
+        base.require(not failed, f"clean run failed: {failed}")
 
     for name, label, expected in (
             ("", "checkpoint-clean-before", {}),
-            *((key, key, want) for key, want in CHECKPOINT_MUTANTS.items()),
-            ("", "checkpoint-clean-after", {})):
+            *((key, key, want) for key, want in (CHECKPOINT_MUTANTS.items() if faults else ())),
+            *([("", "checkpoint-clean-after", {})] if faults else ())):
         failures = cases.run_cases(drivers[name], drivers[name], directory / label, CHECKPOINT_MATRIX)
         base.require(mutation_reasons.detected(expected, failures) if expected else not failures,
                      f"{label} failed {mutation_reasons.causes(failures)}, expected {expected}: {failures}")

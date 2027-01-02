@@ -12,6 +12,9 @@ import check
 import job_record
 import mutation_reasons
 
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import fault_controls  # noqa: E402
+
 # Each seeded defect with the case it fails and the label of that case's check.
 MUTANTS = {
     "prefix_open": {"scope": "outside_prefix_sent"},
@@ -37,6 +40,9 @@ def build(record, directory, name):
 
 def main():
     mutation_reasons.self_test()
+    if not fault_controls.wanted("verify:s3-live", fault_controls.defines(
+        "S3_MUTANT", MUTANTS, "odin/connectors/s3")):
+        return
     directory = Path(sys.argv[1]).resolve()
     directory.mkdir(parents=True, mode=0o700)
     with job_record.recording("s3-mutants", directory / "jobs.json") as record:

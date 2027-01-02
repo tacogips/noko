@@ -21,6 +21,7 @@ from _port_base_common import (
 )
 sys.path.append(str(Path(__file__).resolve().parents[1] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ADAPTER = "examples/kv_lease/kv_lease_adapter.gen.odin"
 QUINT = raven("raven-quint")
@@ -33,6 +34,10 @@ def mismatch(log: str, trace: str) -> list[str]:
 
 
 def run() -> None:
+    faults = fault_controls.wanted("test:quint", [
+        ("counter cap", "counter/counter.odin", "#config(RAVEN_COUNTER_CAP,"),
+        ("keep expired", "examples/kv_lease/kv_lease.odin", "#config(RAVEN_KV_KEEP_EXPIRED,"),
+    ])
     with Harness("stage3") as h:
         d = h.dir
         backup: list[str] = []  # non-empty while the adapter is tampered
@@ -86,8 +91,9 @@ def run() -> None:
         kv_mutant = h.path("kv_lease_mutant")
         h.run(["odin", "build", "examples/counter_declarative", *check_modes.plain(), f"-out:{counter}"])
         h.run(["odin", "build", "examples/kv_lease", *check_modes.plain(), f"-out:{kv}"])
-        h.run(["odin", "build", "examples/counter_declarative", *check_modes.plain(), f"-out:{counter_mutant}", "-define:RAVEN_COUNTER_CAP=11"])
-        h.run(["odin", "build", "examples/kv_lease", *check_modes.plain(), f"-out:{kv_mutant}", "-define:RAVEN_KV_KEEP_EXPIRED=true"])
+        if faults:
+            h.run(["odin", "build", "examples/counter_declarative", *check_modes.plain(), f"-out:{counter_mutant}", "-define:RAVEN_COUNTER_CAP=11"])
+            h.run(["odin", "build", "examples/kv_lease", *check_modes.plain(), f"-out:{kv_mutant}", "-define:RAVEN_KV_KEEP_EXPIRED=true"])
 
         print("== real Quint traces replay on the clean implementations ==", flush=True)
         h.run(
@@ -160,12 +166,17 @@ def run() -> None:
             h.expect_failure(pattern, [bad, regression])
             h.run([clean, regression])
 
-        mutant("counter_cap", counter, counter_mutant, "kind STATE_MISMATCH",
-               "tests/regression/counter_cap_mutant.itf.json", counter_traces)  # fmt: skip
-        h.require_log("field value: expected 10 actual 11")
-        mutant("kv_keep_expired", kv, kv_mutant, "kind STATE_MISMATCH",
-               "tests/regression/kv_keep_expired_mutant.itf.json", kv_traces)  # fmt: skip
-        h.require_log("field (store|active): expected")
+        if faults:
+            mutant("counter_cap", counter, counter_mutant, "kind STATE_MISMATCH",
+                   "tests/regression/counter_cap_mutant.itf.json", counter_traces)  # fmt: skip
+            h.require_log("field value: expected 10 actual 11")
+            mutant("kv_keep_expired", kv, kv_mutant, "kind STATE_MISMATCH",
+                   "tests/regression/kv_keep_expired_mutant.itf.json", kv_traces)  # fmt: skip
+            h.require_log("field (store|active): expected")
+
+        else:
+            h.run([counter, "tests/regression/counter_cap_mutant.itf.json"])
+            h.run([kv, "tests/regression/kv_keep_expired_mutant.itf.json"])
 
         print("== driver failure kinds on tampered kv_lease traces ==", flush=True)
         base = kv_traces[0]

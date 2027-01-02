@@ -30,6 +30,7 @@ from workflow_process import (  # noqa: E402
     test_launches, test_run)
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR") or not os.environ.get("TMPDIR"):
     sys.exit("run through mise run verify:workflow-description")
@@ -144,6 +145,9 @@ def layout_caught(out):
     return one_summary(out, 1, failed=True) and failed_row(out, LAYOUT_TEST) and layout_refused(out)
 
 
+LAYOUT_GUARD = " if e := check_layout(o.db, o.root.authority); e != .None { return {}, e }\n"
+
+
 def layout_mutant(run=run, root=RUN):
     """Without the in-transaction layout check the damage test must fail.
 
@@ -157,7 +161,7 @@ def layout_mutant(run=run, root=RUN):
     require(one_summary(said, 1), "the layout control did not run its test")
     layout_copy(tree)
     target = tree / "odin/catalog/detail_darwin.odin"
-    line = " if e := check_layout(o.db, o.root.authority); e != .None { return {}, e }\n"
+    line = LAYOUT_GUARD
     text = target.read_text()
     require(text.count(line) == 1, "the layout mutant no longer selects one site")
     target.write_text(text.replace(line, ""))
@@ -328,7 +332,7 @@ def replay_effective(trace_dir, binary):
             require(actual.strip() == expected, f"{name} row {index}: expected {expected}, got {actual!r}")
 
 
-def model():
+def model(faults):
     spec = f"{HERE}/WorkflowDescription.qnt"
     traces = RUN / "traces"
     traces.mkdir()
@@ -363,7 +367,7 @@ def model():
 
     clean()
     # Each mutant edits a private copy of the production sources.
-    for name, source, before, after, witness, expected in MUTANTS:
+    for name, source, before, after, witness, expected in MUTANTS if faults else ():
         tree = RUN / f"mutant-{name}"
         for package in ("workflowdescription", "flowplan", "agentaccess", "datastep", "statestep",
                         "cachepolicy", "stdoutprojection", "launchvalues"):
@@ -424,6 +428,7 @@ def check_evidence(logs):
             f"evidence split: {done}")
 
 
+@fault_controls.rehearsal
 def check_launches(root):
     """Each source and mode is built once, the tests are selected at run time, and
     a failed build or an empty selection is never a rejection of the mutant."""
@@ -553,6 +558,7 @@ def check_replay_judgment(root):
     require(divergence is not None and divergence[:2] == (0, "output"), "output beside a refusal was accepted")
 
 
+@fault_controls.rehearsal
 def check_mutant_judgment():
     """Only the named witness with the whole first divergence rejects a mutant. The
     cases are read from the model and the replay contract, not from MUTANTS."""
@@ -1192,8 +1198,13 @@ def main():
     boundaries()
     lean()
     unit()
-    layout_mutant()
-    model()
+    faults = fault_controls.wanted("verify:workflow-description", [
+        ("catalog layout", "odin/catalog/detail_darwin.odin", LAYOUT_GUARD),
+        *((name, ROOT / PACKAGE / source, old) for name, source, old, *_ in MUTANTS),
+    ])
+    if faults:
+        layout_mutant()
+    model(faults)
     processes()
     print(f"workflow description gate ok, logs in {RUN}")
 

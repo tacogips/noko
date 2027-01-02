@@ -34,6 +34,7 @@ from workflow_process import (  # noqa: E402
     PROCESS_LIMIT, Checkout, ScriptedTests, test_build, test_launches, test_run)
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR") or not os.environ.get("TMPDIR"):
     sys.exit("run through mise run verify:definition-edits")
@@ -151,7 +152,19 @@ def check_launches():
         require(False, f"a unit run with a {fault} fault was accepted")
 
 
+MUTANTS = (("DEFINITION_MUTANT", "off_by_one", "both_directions", 2, "version"),
+           ("DEFINITION_MUTANT", "missing_revision_check", "stale_aba", 3, "status"),
+           ("DEFINITION_MUTANT", "retained_redo", "branch_replacement", 5, "branch"),
+           ("REPLAY_MUTANT", "wrong_owner", "both_directions", 1, "cursor"),
+           ("REPLAY_MUTANT", "double_publication", "both_directions", 1, "revision"))
+
+
 def model():
+    faults = fault_controls.wanted("verify:definition-edits", [
+        row for key, mutant, *_ in MUTANTS
+        for row in fault_controls.defines(key, (mutant,), "odin/definitionedit" if key == "DEFINITION_MUTANT"
+                                          else "tests/definition_edits/replay")
+    ])
     spec = "tests/definition_edits/DefinitionEdit.qnt"
     witnesses = ["both_directions", "branch_replacement", "stale_aba", "exact_retry", "revocation", "full_history"]
     traces = RUN / "traces"
@@ -167,12 +180,8 @@ def model():
     replay = RUN / "replay"
     run("replay-build", ["odin", "build", "tests/definition_edits/replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("replay", [replay, *named])
-    mutants = (("DEFINITION_MUTANT", "off_by_one", "both_directions", 2, "version"),
-               ("DEFINITION_MUTANT", "missing_revision_check", "stale_aba", 3, "status"),
-               ("DEFINITION_MUTANT", "retained_redo", "branch_replacement", 5, "branch"),
-               ("REPLAY_MUTANT", "wrong_owner", "both_directions", 1, "cursor"),
-               ("REPLAY_MUTANT", "double_publication", "both_directions", 1, "revision"))
-    for key, mutant, witness, step, field in mutants:
+
+    for key, mutant, witness, step, field in MUTANTS if faults else ():
         exe = RUN / f"replay-{mutant}"
         run(f"build-{mutant}", ["odin", "build", "tests/definition_edits/replay", *check_modes.plain(), f"-define:{key}={mutant}",
                                 f"-out:{exe}"])

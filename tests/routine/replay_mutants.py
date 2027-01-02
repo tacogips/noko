@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 work = Path(sys.argv[1])
 
@@ -41,6 +42,10 @@ MUTANTS = [
     ("inclusive", "queue", "outcome"),
 ]
 
+faults = fault_controls.wanted("verify:routines", fault_controls.defines(
+    "ROUTINE_MUTANT", (row[0] for row in [*MUTANTS, *ACCESS_MUTANTS]), "odin/routine"))
+
+
 
 def require(condition, message):
     if not condition:
@@ -63,14 +68,14 @@ for trace in traces:
     code, output = replay("routine-replay", trace)
     require(code == 0, f"The clean replay must accept {trace.name} (exit {code})\n{output}")
 
-for mutant, name, field in ACCESS_MUTANTS:
+for mutant, name, field in ACCESS_MUTANTS if faults else ():
     built = subprocess.run(
         ["odin", "build", "odin/routine/replay", *check_modes.plain(), "-vet", "-vet-packages:main,routine",
          f"-define:ROUTINE_MUTANT={mutant}", f"-out:{(work / f'routine-replay-{mutant}').resolve()}"],
         cwd=Path(__file__).resolve().parents[2], text=True, capture_output=True, timeout=600)
     require(built.returncode == 0, f"The {mutant} mutant did not build\n{built.stdout}{built.stderr}")
 
-for mutant, name, field in MUTANTS + ACCESS_MUTANTS:
+for mutant, name, field in MUTANTS + ACCESS_MUTANTS if faults else ():
     code, output = replay(f"routine-replay-{mutant}", work / f"{name}Test.itf.json")
     require(code == 1 and "STATE_MISMATCH" in output and field in output,
             f"The {mutant} mutant must be rejected on {field} (exit {code})\n{output}")

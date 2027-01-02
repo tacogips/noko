@@ -23,6 +23,10 @@ from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 sys.path.append(str(ROOT / "tests"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
+
+faults = fault_controls.wanted("verify:workflow-instances", fault_controls.defines(
+        "IE_MUTANT", ("session",), "odin/instanceexecution/replay"))
 import mutant_tests  # noqa: E402
 import native_tests  # noqa: E402
 
@@ -265,12 +269,13 @@ if exe:
         require(len(files) == 100, f"expected 100 simulated traces, found {len(files)}")
         run("replay-simulated", [exe, *files])
     # The control must build and then diverge at the wrong-session cancellation.
-    mutated = build("mutant-session", "-define:IE_MUTANT=session")
-    if mutated:
-        for label, trace in (("mutant-session", TRACES / "wrong_session_run.itf.json"),
-                             ("mutant-session-retained", RETAINED)):
-            ok, out = run(label, [mutated, trace], expect=(1,))
-            require(ok and "STATE_MISMATCH" in out, f"{label} was not rejected")
+    if faults:
+        mutated = build("mutant-session", "-define:IE_MUTANT=session")
+        if mutated:
+            for label, trace in (("mutant-session", TRACES / "wrong_session_run.itf.json"),
+                                 ("mutant-session-retained", RETAINED)):
+                ok, out = run(label, [mutated, trace], expect=(1,))
+                require(ok and "STATE_MISMATCH" in out, f"{label} was not rejected")
 
 if require(len(binaries) == len(check_modes.select(("none", "speed"))), "every selected build is required"):
     # Both journeys run in both settings: one build takes both, two builds one each.

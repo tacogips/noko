@@ -25,6 +25,7 @@ import tempfile
 import fcntl
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 if not os.environ.get("RAVEN_RUN_DIR"):
@@ -401,7 +402,14 @@ def cli_cases(label, binary):
     return f, filtered
 
 
+REPLAY_MUTANTS = (("order", "populated", "output"), ("claim", "filtered", "output"),
+                                 ("revision", "updated", "output"), ("listwrite", "populated", "writes"),
+                                 ("earlyreplace", "failed", "status"))
+
+
 def main():
+    faults = fault_controls.wanted("verify:specialist-catalog", fault_controls.defines(
+        "SPECIALIST_MUTANT", (row[0] for row in REPLAY_MUTANTS), f"{PKG}/replay"))
     for needed in ("quint", "lean", "odin"):
         if not shutil.which(needed):
             sys.exit(f"missing pinned tool {needed}")
@@ -474,9 +482,7 @@ def main():
     run("build-replay", ["odin", "build", f"{PKG}/replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
     for name in names:
         run(f"replay-{name}", [replay, traces / f"{name}_run.itf.json"])
-    for mutant, trace, field in (("order", "populated", "output"), ("claim", "filtered", "output"),
-                                 ("revision", "updated", "output"), ("listwrite", "populated", "writes"),
-                                 ("earlyreplace", "failed", "status")):
+    for mutant, trace, field in REPLAY_MUTANTS if faults else ():
         binary = RUN / f"replay-{mutant}"
         run(f"build-{mutant}", ["odin", "build", f"{PKG}/replay", *check_modes.plain(), "-vet", f"-define:SPECIALIST_MUTANT={mutant}",
                                 f"-out:{binary}"])

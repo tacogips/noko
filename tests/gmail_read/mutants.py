@@ -13,6 +13,9 @@ from urllib.parse import urlencode
 import check
 import evidence
 
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import fault_controls  # noqa: E402
+
 # What each defect must be seen to do: {case: the observation that fails}.
 MUTANTS = {
     "renew_never": {
@@ -41,6 +44,7 @@ MUTANTS = {
 CASES = [f.__name__ for f in check.CASES if f.__name__ != "noko_cli"]
 
 
+@fault_controls.rehearsal
 def long_ids_stub():
     """long_ids against stubbed runs: only the refusal of the long id credits
     short_attachment_id. No process, file or socket."""
@@ -210,6 +214,9 @@ def main():
     long_ids_stub()
     secrecy_stub()
     lifecycle_stub()
+    if not fault_controls.wanted("verify:gmail-read", fault_controls.defines(
+        "GMAIL_MUTANT", MUTANTS, "odin/connectors/gmail")):
+        return
     directory = Path(sys.argv[1]).resolve()
     directory.mkdir(parents=True, mode=0o700)
     names = ["", *MUTANTS]

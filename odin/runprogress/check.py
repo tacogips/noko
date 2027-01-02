@@ -27,6 +27,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / 'odin' / 'runprogress'
@@ -54,11 +55,40 @@ def value(v):
     return v
 
 
+UNIT_MUTANTS = [
+    ('stale-generation', 'evidence.odin', 'if ev.generation != b.generation {return {}, .Stale_Generation}',
+     'if false {return {}, .Stale_Generation}'),
+    ('heartbeat-progress', 'evidence.odin', 'return rc.Request{id = id, op = .Heartbeat, key = b.key, seq = ev.seq}, .Liveness',
+     'return rc.Request{id = id, op = .Progress, key = b.key, seq = ev.seq, progress = .Output}, .Liveness'),
+    ('ignored-cancel', 'replace.odin', 'if f.cancelled {return .Cancelled}', ''),
+    ('budget-bypass', 'replace.odin', 'if f.root_used >= f.root_limit {return .Root_Limit}', ''),
+    ('stale-key', 'evidence.odin', 'if ev.key != b.key {return {}, .Stale_Key}', ''),
+    ('bad-sequence', 'evidence.odin',
+     'if b.last_seq == max(u64) || ev.seq != b.last_seq + 1 {return {}, .Bad_Sequence}', ''),
+    ('unsafe-effects', 'replace.odin', 'if !f.effects_safe {return .Unsafe_Effects}', ''),
+    ('refusal-mapping', 'outcome.odin', 'case .Provider_Refused: m.outcome = .Refused',
+     'case .Provider_Refused: m.outcome = .Failed'),
+    ('watch-root-budget-bypass', 'attempt_watch_budget.odin',
+     'if u64(count) > u64(current.limit) - used {return current, .Root_Limit}', ''),
+    ('watch-dispatch-stamp-bypass', 'attempt_watch_ingress.odin',
+     'slot.stamp != packet.stamp || id == 0', 'id == 0'),
+    ('missing-stop', 'replace.odin', 'if !f.stop_confirmed {return .Not_Confirmed}', ''),
+]
+
+
 def main():
     os.chdir(ROOT)
     if not os.environ.get('RAVEN_RUN_DIR'):
         os.execv('.raven/raven', ['.raven/raven', 'builds', 'run', '--',
                                   sys.executable, '-B', str(Path(__file__).resolve())])
+    controls_path = ROOT / 'tests/run_progress/replay_controls.json'
+    replay_controls = json.loads(controls_path.read_text())
+    faults = fault_controls.wanted('verify:cli-matrix', [
+        *((f"unit {name}", PKG / file, old) for name, file, old, _ in UNIT_MUTANTS),
+        *((f"replay {control['name']} edit {index}",
+           ROOT / 'odin' / control['package'] / control['file'], change['anchor'])
+          for control in replay_controls for index, change in enumerate(control['edits'], 1)),
+    ])
     evidence = ROOT / '.raven' / 'run-progress-check'
     evidence.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix='control.', dir=evidence))
@@ -117,46 +147,28 @@ def main():
             r = test('pkg', PKG, mode)
             note(r.returncode == 0 and 'were successful' in r.stdout, f'package tests {mode}')
 
-        tree = scratch / 'mutant'
-        (tree / 'odin').mkdir(parents=True)
-        for entry in sorted((ROOT / 'odin').iterdir()):
-            if entry.name != 'runprogress':
-                (tree / 'odin' / entry.name).symlink_to(entry)
-        (tree / 'vendor').symlink_to(ROOT / 'vendor')
-        (tree / 'examples').symlink_to(ROOT / 'examples')
-        target = tree / 'odin' / 'runprogress'
-        shutil.copytree(PKG, target, symlinks=True)
+        if faults:
+            tree = scratch / 'mutant'
+            (tree / 'odin').mkdir(parents=True)
+            for entry in sorted((ROOT / 'odin').iterdir()):
+                if entry.name != 'runprogress':
+                    (tree / 'odin' / entry.name).symlink_to(entry)
+            (tree / 'vendor').symlink_to(ROOT / 'vendor')
+            (tree / 'examples').symlink_to(ROOT / 'examples')
+            target = tree / 'odin' / 'runprogress'
+            shutil.copytree(PKG, target, symlinks=True)
 
-        controls = [
-            ('stale-generation', 'evidence.odin', 'if ev.generation != b.generation {return {}, .Stale_Generation}',
-             'if false {return {}, .Stale_Generation}'),
-            ('heartbeat-progress', 'evidence.odin', 'return rc.Request{id = id, op = .Heartbeat, key = b.key, seq = ev.seq}, .Liveness',
-             'return rc.Request{id = id, op = .Progress, key = b.key, seq = ev.seq, progress = .Output}, .Liveness'),
-            ('ignored-cancel', 'replace.odin', 'if f.cancelled {return .Cancelled}', ''),
-            ('budget-bypass', 'replace.odin', 'if f.root_used >= f.root_limit {return .Root_Limit}', ''),
-            ('stale-key', 'evidence.odin', 'if ev.key != b.key {return {}, .Stale_Key}', ''),
-            ('bad-sequence', 'evidence.odin',
-             'if b.last_seq == max(u64) || ev.seq != b.last_seq + 1 {return {}, .Bad_Sequence}', ''),
-            ('unsafe-effects', 'replace.odin', 'if !f.effects_safe {return .Unsafe_Effects}', ''),
-            ('refusal-mapping', 'outcome.odin', 'case .Provider_Refused: m.outcome = .Refused',
-             'case .Provider_Refused: m.outcome = .Failed'),
-            ('watch-root-budget-bypass', 'attempt_watch_budget.odin',
-             'if u64(count) > u64(current.limit) - used {return current, .Root_Limit}', ''),
-            ('watch-dispatch-stamp-bypass', 'attempt_watch_ingress.odin',
-             'slot.stamp != packet.stamp || id == 0', 'id == 0'),
-            ('missing-stop', 'replace.odin', 'if !f.stop_confirmed {return .Not_Confirmed}', ''),
-        ]
-        for name, filename, anchor, mutant in controls:
-            note(test('pristine-' + name, target, 'none').returncode == 0, f'control {name}: pristine passes')
-            text = (target / filename).read_text()
-            note(text.count(anchor) == 1, f'control {name}: anchor present once')
-            if text.count(anchor) == 1:
-                (target / filename).write_text(text.replace(anchor, mutant))
-                broken = test('mutant-' + name, target, 'none')
-                note(broken.returncode != 0 and 'Error:' not in broken.stdout,
-                     f'control {name}: mutant fails a test')
-                (target / filename).write_text(text)
-                note(test('restored-' + name, target, 'none').returncode == 0, f'control {name}: restored passes')
+            for name, filename, anchor, mutant in UNIT_MUTANTS:
+                note(test('pristine-' + name, target, 'none').returncode == 0, f'control {name}: pristine passes')
+                text = (target / filename).read_text()
+                note(text.count(anchor) == 1, f'control {name}: anchor present once')
+                if text.count(anchor) == 1:
+                    (target / filename).write_text(text.replace(anchor, mutant))
+                    broken = test('mutant-' + name, target, 'none')
+                    note(broken.returncode != 0 and 'Error:' not in broken.stdout,
+                         f'control {name}: mutant fails a test')
+                    (target / filename).write_text(text)
+                    note(test('restored-' + name, target, 'none').returncode == 0, f'control {name}: restored passes')
 
         # Quint model, directed witnesses and the seeded corpus.
         model = PKG / 'model.qnt'
@@ -226,8 +238,6 @@ def main():
         # Compiling semantic mutants. Each one builds, fails the named witness at the
         # named step and operation, and shows the expected field divergences. The
         # restored source passes the same witness again.
-        controls_path = ROOT / 'tests' / 'run_progress' / 'replay_controls.json'
-        replay_controls = json.loads(controls_path.read_text())
         note(len(replay_controls) >= 6, 'replay controls cover the six approved faults')
 
         def mutant_tree(label, package):
@@ -251,7 +261,7 @@ def main():
                 return None
             return run(f'control-{label}', [str(binary), str(traces[trace])])
 
-        for control in replay_controls:
+        for control in replay_controls if faults else ():
             name = control['name']
             tree = mutant_tree(name, control['package'])
             source = tree / 'odin' / control['package'] / control['file']

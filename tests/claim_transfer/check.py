@@ -28,6 +28,7 @@ from noko_simulation import run_dir, simulation_dir  # noqa: E402
 import check_link  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -151,6 +152,9 @@ if ok:
 # 5. Production decision replay and targeted mutants.
 NAMED = ["superseded", "reverse", "delayed", "expiry", "lost", "winner", "overflow", "remote", "refusal"]
 MUTANTS = ["drop_fence", "key_by_revision", "retry_lost_ack", "accept_equality", "hide_loser", "local_fallback"]
+
+faults = fault_controls.wanted("verify:claim-transfer", fault_controls.defines(
+        "CLAIM_MUTANT", MUTANTS, "tests/claim_transfer/replay"))
 VET = ["-vet", "-vet-packages:main,eventstore_policy", ATTR]
 run("deps-replay", ["python", "-B", DEPS, "tests/claim_transfer/replay", "--require", "odin/eventstore/policy",
                     "--require", "vendor/raven/quint-odin", "--forbid", "odin/cmd", "--forbid", "odin/runhost"])
@@ -160,13 +164,14 @@ if built:
     named = [traces / f"{n}_run.itf.json" for n in NAMED]
     if require(all(p.is_file() for p in named), "a named trace is missing"):
         run("replay-named", [exe, *named])
-        for m in MUTANTS:
+        for m in MUTANTS if faults else ():
             mexe = RUN / f"replay-{m}"
             mb, _ = run(f"mutant-build-{m}", ["odin", "build", "tests/claim_transfer/replay", *check_modes.plain(), *VET,
                                               f"-define:CLAIM_MUTANT={m}", f"-out:{mexe}"])
             if mb:
                 run(f"mutant-rejected-{m}", [mexe, *named], expect=(1,))
-        run("replay-named-again", [exe, *named])
+        if faults:
+            run("replay-named-again", [exe, *named])
     if simulated:
         files = sorted(simulated.glob("*.itf.json"))
         require(len(files) == 100, f"expected 100 simulated traces, found {len(files)}")

@@ -29,6 +29,7 @@ from noko_simulation import run_dir, simulation_dir  # noqa: E402
 import check_link  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -67,6 +68,9 @@ COMMIT_FAULT_TESTS = [
     "durable_bound_commits_reported_failed_recover_once",
     "an_occurrence_commit_that_cannot_be_ended_is_never_accepted",
 ]
+MUTANTS = ["wrong_token_ack", "premature_cursor", "allow_overlap", "uncertain_reissue", "unchecked_evidence"]
+faults = fault_controls.wanted("verify:event-delivery", fault_controls.defines(
+    "LEDGER_MUTANT", MUTANTS, 'odin/eventstore/policy/replay'))
 COUNTER = [0]
 
 
@@ -185,7 +189,6 @@ if ok:
 # 6. Production replay and targeted mutants.
 NAMED = ["happy", "conflict", "overlap", "gap", "wrong_authority", "pending_ack", "crash_before_publish",
          "crash_after_publish", "busy", "cancel", "interrupted", "altered_evidence", "independent_sources", "unknown"]
-MUTANTS = ["wrong_token_ack", "premature_cursor", "allow_overlap", "uncertain_reissue", "unchecked_evidence"]
 VET = ["-vet", "-vet-packages:main,eventstore_policy", ATTR]
 exe = RUN / "replay"
 built, _ = run("replay-build", ["odin", "build", "odin/eventstore/policy/replay", *check_modes.plain(), *VET, f"-out:{exe}"])
@@ -193,7 +196,7 @@ if built:
     named = [traces / f"{n}_run.itf.json" for n in NAMED]
     if require(all(p.is_file() for p in named), "a named trace is missing"):
         run("replay-named", [exe, *named])
-        for m in MUTANTS:
+        for m in MUTANTS if faults else ():
             mexe = RUN / f"replay-{m}"
             mb, _ = run(f"mutant-build-{m}", ["odin", "build", "odin/eventstore/policy/replay", *check_modes.plain(), *VET,
                                               f"-define:LEDGER_MUTANT={m}", f"-out:{mexe}"])

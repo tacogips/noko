@@ -14,6 +14,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 from test_completion import problem  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -75,7 +76,14 @@ def run_logged(logs, env, name, argv, expect_fail=False, *, unit_count=None):
     return text
 
 
+LEAN_EXPIRY = "decide (s.expires < now)"
+
+
 def main():
+    faults = fault_controls.wanted("verify:task-reconcile", [
+        ("Lean expiry", PROOF, LEAN_EXPIRY),
+        ("cancellation", DECIDE, GUARD),
+    ])
     os.chdir(ROOT)
     need(bool(os.environ.get("RAVEN_RUN_DIR")), "run through .raven/raven builds run")
     work = Path(os.environ["RAVEN_RUN_DIR"]).resolve() / "task-reconcile"
@@ -102,11 +110,12 @@ def main():
     for banned in ("sorry", "admit", "axiom", "native_decide"):
         need(re.search(r"\b" + banned + r"\b", text) is None, "proof uses " + banned)
     run("lean", [".raven/raven", "lean", "prove", PROOF])
-    guard = "decide (s.expires < now)"
-    need(text.count(guard) == 1, "the expiry guard of the proof moved")
-    weak = work / "Weak.lean"
-    weak.write_text(text.replace(guard, "decide (s.expires ≤ now)"))
-    run("lean-weakened", [".raven/raven", "lean", "prove", weak], expect_fail=True)
+    if faults:
+        guard = LEAN_EXPIRY
+        need(text.count(guard) == 1, "the expiry guard of the proof moved")
+        weak = work / "Weak.lean"
+        weak.write_text(text.replace(guard, "decide (s.expires ≤ now)"))
+        run("lean-weakened", [".raven/raven", "lean", "prove", weak], expect_fail=True)
 
     run_units(run, work)
 
@@ -155,20 +164,21 @@ def main():
             bad = diverges(replay, path)
             need(bad is None, bad and bad[1])
 
-    tree = work / "mutant"
-    shutil.copytree(ROOT / "odin/taskreconcile", tree / "odin/taskreconcile",
-                    ignore=shutil.ignore_patterns("proofs", "local", "*_test.odin"))
-    shutil.copytree(ROOT / "tests/task_reconcile/replay", tree / "tests/task_reconcile/replay")
-    source = tree / DECIDE
-    body = source.read_text()
-    need(body.count(GUARD) == 1, "the cancellation mutant no longer matches the source")
-    source.write_text(body.replace(GUARD, ""))
-    binary = tree / "replay-bin"
-    run("mutant-build", ["odin", "build", tree / "tests/task_reconcile/replay", *check_modes.plain(), f"-out:{binary}"])
-    witness = [p for p in directed if p.name.startswith(PREDICTED[0])]
-    need(bool(witness), "the predicted witness is missing")
-    bad = diverges(binary, witness[0])
-    need(bad is not None and bad[0] == PREDICTED[1], f"the cancellation mutant did not fail as predicted: {bad}")
+    if faults:
+        tree = work / "mutant"
+        shutil.copytree(ROOT / "odin/taskreconcile", tree / "odin/taskreconcile",
+                        ignore=shutil.ignore_patterns("proofs", "local", "*_test.odin"))
+        shutil.copytree(ROOT / "tests/task_reconcile/replay", tree / "tests/task_reconcile/replay")
+        source = tree / DECIDE
+        body = source.read_text()
+        need(body.count(GUARD) == 1, "the cancellation mutant no longer matches the source")
+        source.write_text(body.replace(GUARD, ""))
+        binary = tree / "replay-bin"
+        run("mutant-build", ["odin", "build", tree / "tests/task_reconcile/replay", *check_modes.plain(), f"-out:{binary}"])
+        witness = [p for p in directed if p.name.startswith(PREDICTED[0])]
+        need(bool(witness), "the predicted witness is missing")
+        bad = diverges(binary, witness[0])
+        need(bad is not None and bad[0] == PREDICTED[1], f"the cancellation mutant did not fail as predicted: {bad}")
 
     binaries = []
     for mode in check_modes.select(("none", "speed")):
@@ -177,7 +187,10 @@ def main():
                               "-vet-packages:main,taskreconcile,reconcilestore,workcli", f"-o:{mode}", f"-out:{binary}"])
         binaries.append(binary)
     print(run("process", [sys.executable, "-B", "tests/task_reconcile/process.py", work / "process", *binaries]))
-    print(f"task reconcile passed: {len(directed)} directed and {len(seeded)} seeded traces, 1 mutant")
+    if faults:
+        print(f"task reconcile passed: {len(directed)} directed and {len(seeded)} seeded traces, 1 mutant")
+    else:
+        print(f"task reconcile passed: {len(directed)} directed and {len(seeded)} seeded traces")
 
 
 if __name__ == "__main__":

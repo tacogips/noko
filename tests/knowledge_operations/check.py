@@ -20,6 +20,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests/knowledge_operations"
@@ -51,6 +52,10 @@ def environment_boundary(source, text):
 
 
 def main():
+    faults = fault_controls.wanted("verify:knowledge-operations", [
+        *fault_controls.defines("KNOWLEDGE_MUTANT", (MUTANT,), "odin/knowledge"),
+        *fault_controls.defines("KNOWLEDGECLI_MUTANT", (FAULT,), "odin/knowledgecli"),
+    ])
     os.chdir(ROOT)
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
     if len(sys.argv) != 2 or not scratch_root:
@@ -144,41 +149,45 @@ def main():
                                     "--max-steps", str(STEPS), "--max-samples", "1", "--seed", str(seed),
                                     "--out-itf", str(target)])
         traces.append(target)
-    retained = TESTS / "regressions" / f"{MUTANT}.itf.json"
+    retained = TESTS / "regressions/drop_on_reject.itf.json"
 
     # Production replay: clean, then the seeded defect, its minimum, clean again.
     env = {"RAVEN_RUN_DIR": str(private("replay-scratch"))}
     clean, mutant = work / "replay-clean", work / "replay-mutant"
     run("replay-build-clean", ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces, retained], env=env)
-    run("replay-build-mutant", ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(),
-                                f"-define:KNOWLEDGE_MUTANT={MUTANT}", f"-out:{mutant}"])
-    witness = [t for t in traces if t.name.startswith(MUTANT_WITNESS)]
-    require(len(witness) == 1, "one rejection witness")
-    for name, trace in (("witness", witness[0]), ("retained", retained)):
-        text = run("mutant-" + name, [mutant, trace], env=env, expect_fail=True)
-        require(MUTANT_FIELD in text, f"mutant did not differ in {MUTANT_FIELD} on the {name} trace")
-    minimized = evidence / "minimized.itf.json"
-    run("shrink", [ROOT / ".raven" / "raven", "quint", "shrink", witness[0], minimized, "--runner", mutant],
-        env={"RAVEN_RUNNER_BIN": str(mutant), **env})
-    require(MUTANT_FIELD in run("minimized-fails", [mutant, minimized], env=env, expect_fail=True),
-            "minimized trace lost the difference")
-    run("minimized-clean", [clean, minimized], env=env)
+    if faults:
+        run("replay-build-mutant", ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(),
+                                    f"-define:KNOWLEDGE_MUTANT={MUTANT}", f"-out:{mutant}"])
+        witness = [t for t in traces if t.name.startswith(MUTANT_WITNESS)]
+        require(len(witness) == 1, "one rejection witness")
+        for name, trace in (("witness", witness[0]), ("retained", retained)):
+            text = run("mutant-" + name, [mutant, trace], env=env, expect_fail=True)
+            require(MUTANT_FIELD in text, f"mutant did not differ in {MUTANT_FIELD} on the {name} trace")
+        minimized = evidence / "minimized.itf.json"
+        run("shrink", [ROOT / ".raven" / "raven", "quint", "shrink", witness[0], minimized, "--runner", mutant],
+            env={"RAVEN_RUNNER_BIN": str(mutant), **env})
+        require(MUTANT_FIELD in run("minimized-fails", [mutant, minimized], env=env, expect_fail=True),
+                "minimized trace lost the difference")
+        run("minimized-clean", [clean, minimized], env=env)
 
     # Real processes against debug and speed builds, plus the publication fault.
     def build_noko(*mode_flags):
         return ["odin", "build", "odin/cmd/noko", *mode_flags, "-vet", f"-vet-packages:{VET_PACKAGES}"]
     debug, fault = work / "noko-debug", work / "noko-fault"
     run("noko-build-debug", [*build_noko("-o:none", "-debug"), f"-out:{debug}"])
-    run("noko-build-fault", [*build_noko(check_modes.tool()), f"-define:KNOWLEDGECLI_MUTANT={FAULT}", f"-out:{fault}"])
+    if faults:
+        run("noko-build-fault", [*build_noko(check_modes.tool()), f"-define:KNOWLEDGECLI_MUTANT={FAULT}", f"-out:{fault}"])
     for mode, binary, extra in check_modes.select((("debug", debug, ["-debug", "-o:none"]), ("speed", noko, ["-o:speed"]))):
         inspector = work / f"inspect-{mode}"
         run("inspect-build-" + mode, ["odin", "build", TESTS / "inspect", "-vet", *extra, f"-out:{inspector}"])
-        out = run("cli-" + mode, [sys.executable, "-B", TESTS / "cli_check.py", binary, fault, inspector,
+        out = run("cli-" + mode, [sys.executable, "-B", TESTS / "cli_check.py", binary, fault if faults else "-", inspector,
                                   private("cli-" + mode)])
         require("knowledge operation CLI checks ok" in out, "CLI checks did not finish")
 
-    summary = {"witnesses": len(traces) - SEEDS, "seeds": SEEDS, "steps": STEPS, "mutant": MUTANT}
+    summary = {"witnesses": len(traces) - SEEDS, "seeds": SEEDS, "steps": STEPS}
+    if faults:
+        summary["mutant"] = MUTANT
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
     print("knowledge operations check passed", evidence.relative_to(ROOT))
 

@@ -19,6 +19,9 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import fault_controls  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 sys.path.append(str(ROOT / "tests"))
@@ -233,6 +236,10 @@ def main(argv):
     if len(argv) != 2:
         sys.exit("usage: mutations.py EMPTY_DIR CLEAN_SUITE")
     work, suite = Path(argv[0]).resolve(), Path(argv[1]).resolve(strict=True)
+    faults = fault_controls.wanted("verify:delegate-agents", [
+        (f"{name} {index}", file, old) for name, edits, _ in MUTANTS
+        for index, (file, old, _) in enumerate(edits)
+    ])
     work.mkdir(parents=True, exist_ok=True)
     if any(work.iterdir()):
         sys.exit(f"scratch is not empty: {work}")
@@ -241,10 +248,11 @@ def main(argv):
         for test in tests:
             clean.single(package, test)
     clean.expect(CLEAN)
-    mutants = mutant_tests.Mutants(run)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        list(pool.map(lambda mutant: one(mutant, work, mutants), MUTANTS))
-    print(f"delegate_agents mutations: {len(MUTANTS)} killed")
+    if faults:
+        mutants = mutant_tests.Mutants(run)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(lambda mutant: one(mutant, work, mutants), MUTANTS))
+        print(f"delegate_agents mutations: {len(MUTANTS)} killed")
 
 
 if __name__ == "__main__":

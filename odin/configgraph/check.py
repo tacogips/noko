@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -47,6 +48,15 @@ MUTANTS = {
     "color": ("LOCALCONFIG_MUTANT", "write"),
     "twice": ("LOCALCONFIG_MUTANT", "write"),
 }
+
+proof_path = ROOT / "odin/localconfig/proofs/Appearance.lean"
+LEAN_CONTROLS = (("Grant", "decide (g = Grant.write) &&"), ("Revision", "decide (r.expected = d.rev) &&"),
+                    ("Name", "decide (r.name = bound) &&"))
+faults = fault_controls.wanted("verify:graphql-configuration", [
+    *((name, proof_path, guard) for name, guard in LEAN_CONTROLS),
+    *(row for name, (switch, _) in MUTANTS.items()
+      for row in fault_controls.defines(switch, (name,), "odin/configgraph", "odin/localconfig")),
+])
 
 
 def run(label, cmd, expect=(0,), timeout=1800, cwd=ROOT):
@@ -99,7 +109,6 @@ require(ok and "not exported" in out and "live" in out and "publish" in out,
         "the private probe did not fail with the visibility diagnostic for both names")
 
 # 3. Lean, with negative controls that drop one guard of the decision.
-proof_path = ROOT / "odin/localconfig/proofs/Appearance.lean"
 proof = proof_path.read_text()
 require(re.search(r"\b(sorry|axiom)\b", proof) is None, "the proof uses sorry or axiom")
 run("lean", [".raven/raven", "lean", "prove", proof_path])
@@ -108,8 +117,7 @@ controls.mkdir()
 # An unchanged copy in the same place must pass, so a control failure is the guard.
 (controls / "Unchanged.lean").write_text(proof)
 run("lean-control-unchanged", [".raven/raven", "lean", "prove", controls / "Unchanged.lean"])
-for name, guard in (("Grant", "decide (g = Grant.write) &&"), ("Revision", "decide (r.expected = d.rev) &&"),
-                    ("Name", "decide (r.name = bound) &&")):
+for name, guard in LEAN_CONTROLS if faults else ():
     if not require(proof.count(guard) == 1, f"the {name} guard is not unique in the proof"):
         continue
     path = controls / f"Without{name}.lean"
@@ -180,7 +188,7 @@ if exe:
     reject("surplus", "write", lambda s: s[1]["inp"].__setitem__("surplus", True))
     run("replay-restored", [exe, traces / "write_run.itf.json"], cwd=RUN)
 
-    for mutant, (define, witness) in MUTANTS.items():
+    for mutant, (define, witness) in MUTANTS.items() if faults else ():
         mutant_exe = build(f"mutant-{mutant}", f"-define:{define}={mutant}")
         if not mutant_exe:
             continue

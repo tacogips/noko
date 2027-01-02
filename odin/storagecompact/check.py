@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 sys.path.insert(0, str(ROOT / "tests"))
 from private_scratch import private_scratch  # noqa: E402
 from storage_compact.check import Fixture, make_store, snapshot  # noqa: E402
@@ -30,6 +31,10 @@ SPEC = "odin/storagecompact/model.qnt"
 NAMED = ["overlap", "zero_free", "bad_counts", "overflow", "plan_live", "busy_default", "live_success",
          "live_busy", "swap", "partial"]
 MUTANTS = {"apply": "plan_live", "lock": "busy_default", "drift": "swap", "overlap": "overlap"}
+
+faults = fault_controls.wanted("verify:storage-compact", fault_controls.defines(
+    "SC_MUTANT", MUTANTS, "odin/storagecompact/replay"))
+
 PURE_IMPORTS = {"core:slice", "core:strings"}
 NATIVE_TESTS = 5
 COUNTER = [0]
@@ -111,10 +116,11 @@ corrupt["states"][-1]["s"]["completed"] = {"#bigint": "7"}
 (RUN / "wrong-completed.itf.json").write_text(json.dumps(corrupt))
 run("replay-negative", [replay, RUN / "wrong-completed.itf.json"], expect=1,
     contains=["STATE_MISMATCH", "completed"])
-for mutant, witness in MUTANTS.items():
-    exe = build(f"mutant-{mutant}", f"-define:SC_MUTANT={mutant}")
-    run(f"mutant-{mutant}-diverges", [exe, traces / f"{witness}_run.itf.json"], expect=1,
-        contains=["STATE_MISMATCH"])
+if faults:
+    for mutant, witness in MUTANTS.items():
+        exe = build(f"mutant-{mutant}", f"-define:SC_MUTANT={mutant}")
+        run(f"mutant-{mutant}-diverges", [exe, traces / f"{witness}_run.itf.json"], expect=1,
+            contains=["STATE_MISMATCH"])
 run("replay-restored", [replay, *named])
 
 # Real executables: checked, optimized and the test-only drift build.

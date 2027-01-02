@@ -18,6 +18,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 TIMEOUT = 1800
 # Parts that may run at once.
@@ -133,11 +134,13 @@ def publisher_ancestor(noko, scratch):
 
 
 def gmail_runners(noko, scratch):
+    faults = fault_controls.wanted("verify:known-faults-tools", fault_controls.defines(
+        "GMAIL_MUTANT", ("bypass_grant",), "odin/connectors/gmail"))
     work = private(scratch, "gmail")
     env = {"RAVEN_RUN_DIR": str(work)}
     clean, bypass = work / "replay-clean", work / "replay-bypass"
-    for target, extra in ((clean, []), (bypass, ["-define:GMAIL_MUTANT=bypass_grant"])):
-        sh(["odin", "build", "odin/connectors/gmail/replay", "-vet", *check_modes.plain(), *extra, f"-out:{target}"])
+    build = ["odin", "build", "odin/connectors/gmail/replay", "-vet", *check_modes.plain()]
+    sh([*build, f"-out:{clean}"])
     traces = private(work, "traces")
     sh(["quint", "test", MODEL, "--backend", "rust", "--match", "^denial_run$",
         "--out-itf", str(traces / "{test}.itf.json")])
@@ -159,6 +162,10 @@ def gmail_runners(noko, scratch):
 
     sh([clean], env=env, expect=2)
     print("ok: A13 no argument is a usage fault", flush=True)
+
+    if not faults:
+        return
+    sh([*build, "-define:GMAIL_MUTANT=bypass_grant", f"-out:{bypass}"])
 
     def denial_mismatch(witness):
         done = subprocess.run([str(bypass), str(witness)], cwd=ROOT, capture_output=True, text=True,

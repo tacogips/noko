@@ -24,6 +24,7 @@ sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 sys.path.append(str(Path(__file__).resolve().parents[2] / "tests"))
 sys.path.append(str(Path(__file__).resolve().parents[2] / "tests" / "web_editor"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 from judgments import one_summary  # noqa: E402
 from workflow_process import test_build, test_launches, test_run  # noqa: E402
 
@@ -617,6 +618,10 @@ def main():
             reviewed_mode()
         except ValueError as error:
             sys.exit(f"browser prior: {error}")
+    faults = fault_controls.wanted("verify:web-bootstrap", [
+        *((name, "odin/localweb/bootstrap.odin", old) for name, (old, *_) in BOOTSTRAP_MUTANTS.items()),
+        *((name, ROOT / "odin/localweb" / source, old) for name, (source, old, *_) in MUTANTS.items()),
+    ])
     check_judgments()
     if not os.environ.get("RAVEN_RUN_DIR"):
         sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -730,7 +735,7 @@ def main():
     run("replay-vectors", [replay, "vectors", *vectors], record=f"vectors {len(WEB_VECTORS)}")
     omitted(run, "replay", replay, witnesses, vectors)
 
-    for name, (source, old, new, witness, row, field, want, got) in MUTANTS.items():
+    for name, (source, old, new, witness, row, field, want, got) in MUTANTS.items() if faults else ():
         package = work / f"mutant-{name}" / "localweb"
         (package / "replay").mkdir(parents=True)
         for path in (ROOT / "odin/localweb").glob("*.odin"):
@@ -773,7 +778,7 @@ def main():
         run(f"labels-{name}", [bootstrap_replay, changed],
             divergence=divergence_line(changed, 2, "capabilities"))
 
-    for name, (old, new, witness, row, field) in BOOTSTRAP_MUTANTS.items():
+    for name, (old, new, witness, row, field) in BOOTSTRAP_MUTANTS.items() if faults else ():
         tree = work / f"mutant-{name}"
         (tree / BOOTSTRAP_REPLAY).mkdir(parents=True)
         for package_name in ("localweb", "configadmin"):

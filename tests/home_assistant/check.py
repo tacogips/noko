@@ -19,6 +19,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(ROOT / p) for p in ("scripts", "odin/catalog", "tests/connector_base",
                                          "tests/provider_transport/loopback_tls")]
 import check_modes
+import fault_controls
 from test_completion import problem
 from fixture_fds import fixture_fds, fd_env
 from pki import Pki
@@ -522,6 +523,9 @@ def drift(c):
 
 
 def cli(work, odin_root):
+    membership = "if !slice.contains(grant.services[:grant.service_count], string(key[:n])) {return {}, false}"
+    source = Path("odin/connectors/homeassistant/request.odin")
+    faults = fault_controls.wanted("verify:home-assistant", [("service membership", source, membership)])
     stock = check_modes.noko().resolve()
     require(stock.is_file(), f"missing built Noko CLI at {stock}")
     consumer = work / "consumer"
@@ -542,14 +546,16 @@ def cli(work, odin_root):
             else:
                 fn(case)
 
-    patch(staged / "odin/connectors/homeassistant/request.odin",
-          "if !slice.contains(grant.services[:grant.service_count], string(key[:n])) {return {}, false}",
-          "_ = string(key[:n])")
-    mutant = build_cli(staged, "service-membership-mutant", odin_root)
-    args = [sys.executable, "-B", str(__file__), "mutant", str(stock), str(mutant), str(work / "mutation")]
-    code, _, stderr = private_tool(args, work / "mutation.log", odin_root)
-    require(code == 1 and b"unlisted service sent one forbidden POST" in stderr,
-            f"service mutation failed to show exactly one forbidden POST: {work / 'mutation.log'}")
+    if faults:
+        candidate = staged / source
+        candidate_text = candidate.read_text()
+        require(candidate_text.count(membership) == 1, "service membership anchor changed")
+        candidate.write_text(candidate_text.replace(membership, "_ = string(key[:n])"))
+        mutant = build_cli(staged, "service-membership-mutant", odin_root)
+        args = [sys.executable, "-B", str(__file__), "mutant", str(stock), str(mutant), str(work / "mutation")]
+        code, _, stderr = private_tool(args, work / "mutation.log", odin_root)
+        require(code == 1 and b"unlisted service sent one forbidden POST" in stderr,
+                f"service mutation failed to show exactly one forbidden POST: {work / 'mutation.log'}")
     for path in work.glob("**/runs/**/*"):
         if path.is_file():
             data = path.read_bytes()

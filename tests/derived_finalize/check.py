@@ -28,6 +28,7 @@ import tempfile
 import time
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
@@ -687,6 +688,10 @@ def barrier_cases(new, driver):
 
 
 def main():
+    faults = fault_controls.wanted("verify:derived-finalize", [
+        ("Lean false theorem", PKG / "proofs/Verified.lean", "end Verified"),
+        *fault_controls.defines("GITFINALIZE_MUTANT", dict.fromkeys([*UNIT_CONTROLS, *REPLAY_CONTROLS]), PKG),
+    ])
     os.chdir(ROOT)
     scratch = os.environ.get("RAVEN_RUN_DIR")
     if not scratch:
@@ -733,11 +738,12 @@ def main():
                        "#print axioms derived_denied_preserves\n#print axioms derived_reconcile_at_successor_preserves\n\nend Verified"))
     text = run("lean-axioms", [ROOT / ".raven/raven", "lean", "prove", audited])
     require("sorryAx" not in text and "ofReduceBool" not in text, "the derived proof depends on an unreviewed axiom")
-    broken = work / "VerifiedFalse.lean"
-    broken.write_text(lean.read_text().replace("end Verified",
-                      "example : eligible childVector childVector \u27e8true, false, true, true\u27e9 = Reason.none := by decide\n\nend Verified"))
-    text = run("lean-false-theorem", [ROOT / ".raven/raven", "lean", "prove", broken], expect_fail=True)
-    require("error" in text.lower(), "a false statement was accepted by the prover")
+    if faults:
+        broken = work / "VerifiedFalse.lean"
+        broken.write_text(lean.read_text().replace("end Verified",
+                          "example : eligible childVector childVector \u27e8true, false, true, true\u27e9 = Reason.none := by decide\n\nend Verified"))
+        text = run("lean-false-theorem", [ROOT / ".raven/raven", "lean", "prove", broken], expect_fail=True)
+        require("error" in text.lower(), "a false statement was accepted by the prover")
 
     # ---- unit vectors, seeded defects and the native derived rebuild ---------------------------------------------------
     for mode in check_modes.select(("none", "speed")):
@@ -750,7 +756,7 @@ def main():
                                       f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
                                       f"-define:ODIN_TEST_NAMES={NATIVE}", f"-out:{work}/native-{mode}"], cwd=fixture)
         require(re.search(r"Finished 1 test in [^\n]*successful", text), "the native derived test did not run exactly once")
-    for mutant, test in UNIT_CONTROLS.items():
+    for mutant, test in UNIT_CONTROLS.items() if faults else ():
         text = run("unit-control-" + mutant, ["odin", "test", PKG, "-vet", "-o:none", f"-define:GITFINALIZE_MUTANT={mutant}",
                                                "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-control-{mutant}"], expect_fail=True)
         require(test in text, f"control {mutant} did not fail {test}")
@@ -772,7 +778,7 @@ def main():
     clean = work / "replay-clean"
     run("replay-build-clean", ["odin", "build", HERE / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces])
-    for mutant, field in REPLAY_CONTROLS.items():
+    for mutant, field in REPLAY_CONTROLS.items() if faults else ():
         binary = work / ("replay-" + mutant)
         run("replay-build-" + mutant, ["odin", "build", HERE / "replay", "-vet", check_modes.tool(),
                                        f"-define:GITFINALIZE_MUTANT={mutant}", f"-out:{binary}"])
@@ -786,7 +792,8 @@ def main():
                 break
         require(failing is not None, f"replay control {mutant} never failed the {field} comparison")
         run(f"replay-control-{mutant}-restored", [clean, failing])
-    run("replay-clean-final", [clean, *traces])
+    if faults:
+        run("replay-clean-final", [clean, *traces])
 
     # ---- real CLI binaries ---------------------------------------------------------------------------------------------
     for mode, flags in check_modes.select((("none", ["-debug", "-o:none"]), ("speed", ["-o:speed"]))):

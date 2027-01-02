@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(ROOT / p) for p in ("scripts", "odin/catalog", "tests/connector_base",
                                          "tests/provider_transport/loopback_tls")]
+import fault_controls
 import check_modes
 from fixture_fds import fixture_fds, fd_env
 from pki import Pki
@@ -44,9 +45,7 @@ def require(condition, message):
 
 
 def patch(path, old, new):
-    source = path.read_text()
-    require(source.count(old) == 1, f"fixture replacement anchor changed in {path.name}")
-    path.write_text(source.replace(old, new))
+    fault_controls.adapt(path, old, new)
 
 
 def command(argv, cwd, env, log, pass_fds=()):

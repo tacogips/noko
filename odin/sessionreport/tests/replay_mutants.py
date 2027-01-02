@@ -13,6 +13,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import fault_controls  # noqa: E402
+
 work = Path(sys.argv[1])
 
 MUTANTS = [
@@ -26,6 +29,12 @@ MUTANTS = [
     ("parkedrunning", "parkedTest", "sessionCode"),
     ("uncertaincompleted", "uncertainTest", "executionCode"),
 ]
+
+faults = fault_controls.wanted("verify:session-reports", [
+    *fault_controls.defines("REPORT_MUTANT", (row[0] for row in MUTANTS), "odin/sessionreport"),
+    *fault_controls.defines("EVENTS_MUTANT", ("anyattempt",), "odin/sessionreport"),
+])
+
 CLEAN = [
     "orderedSuccessTest", "sessionTableTest", "executionTableTest", "parkedTest", "uncertainTest", "logsTest",
     "boundaryTest", "missingAgeTest", "saturationTest", "earlyTest", "refusalTest", "usageTest", "damagedTest",
@@ -50,13 +59,14 @@ def accept_all():
 accept_all()
 print(f"Clean replay accepted {len(CLEAN)} traces")
 
-for mutant, name, field in MUTANTS:
+for mutant, name, field in MUTANTS if faults else ():
     code, output = replay(f"reports-replay-{mutant}", work / f"{name}.itf.json")
     if code != 1 or "STATE_MISMATCH" not in output or field not in output:
         sys.exit(f"The {mutant} mutant must be rejected on {field} (exit {code})\n{output}")
     print(f"Mutant {mutant} rejected")
 
-accept_all()
+if faults:
+    accept_all()
 
 trace = json.loads((work / "orderedSuccessTest.itf.json").read_text())
 changed = [s for s in trace["states"] if s["inp"]["op"] == "publish"]
@@ -84,7 +94,8 @@ for name in EVENT_TRACES:
         sys.exit(f"The clean events replay must accept {trace.name} (exit {code})\n{output}")
 print(f"Clean events replay accepted {len(EVENT_TRACES)} traces")
 
-code, output = replay("events-replay-anyattempt", work / "events" / "changedAttemptTest.itf.json")
-if code != 1 or "STATE_MISMATCH" not in output or "second" not in output:
-    sys.exit(f"The anyattempt mutant must be rejected on second (exit {code})\n{output}")
-print("Mutant anyattempt rejected")
+if faults:
+    code, output = replay("events-replay-anyattempt", work / "events" / "changedAttemptTest.itf.json")
+    if code != 1 or "STATE_MISMATCH" not in output or "second" not in output:
+        sys.exit(f"The anyattempt mutant must be rejected on second (exit {code})\n{output}")
+    print("Mutant anyattempt rejected")

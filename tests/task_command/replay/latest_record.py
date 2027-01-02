@@ -10,6 +10,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_modes
+import fault_controls
 
 COLUMNS = ("state", "version", "expected", "fence", "superseded", "busy", "reserved", "evidence",
            "cancel", "handover", "schema", "writes", "reason")
@@ -29,6 +30,9 @@ def shown(value):
 
 
 def check(work):
+    faults = fault_controls.wanted("verify:task-command-parity", [
+        ("latest recorded gate", SOURCE, TRAVERSAL.decode()),
+    ])
     replay = work / f"replay-{check_modes.last()}"
     require(replay.is_file(), f"missing healthy replay {replay}")
     evidence = Path(tempfile.mkdtemp(prefix="latest-gate-evidence.", dir=ROOT / ".raven")).resolve()
@@ -70,24 +74,26 @@ def check(work):
             ("needsDecision", "3", "0", "0", "Completion_Unmet"),
         ], f"unexpected model states {expected}")
 
-        for package in ("taskcommand", "datastep"):
-            relative = Path("odin") / package
-            shutil.copytree(ROOT / relative, scratch / relative, ignore=shutil.ignore_patterns("proofs", "*_test.odin"))
-        runner = Path("tests/task_command/replay")
-        shutil.copytree(ROOT / runner, scratch / runner)
-        (scratch / SOURCE).write_bytes(original.replace(TRAVERSAL, b"for gate in ledger.gates {"))
-        binary = scratch / "replay-mutant"
-        run("build", ["odin", "build", scratch / runner, "-vet", check_modes.tool(), f"-out:{binary}"])
-
         def replay_rows(label, target):
             done = run(label, [target], operations="\n".join(ops) + "\n")
             require(not done.stderr, f"{label} reported an unexpected diagnostic")
             return [line.split() for line in done.stdout.splitlines()]
 
         require(replay_rows("healthy", replay) == expected, "healthy replay diverged from the model")
-        mutant = [r.copy() for r in expected]
-        mutant[1][7] = "1"
-        mutant[2][0], mutant[2][1], mutant[2][7], mutant[2][11], mutant[2][12] = "succeeded", "4", "1", "1", "None"
-        require(replay_rows("mutant", binary) == mutant, "mutant survived or diverged at an unexpected column or step")
+        if faults:
+            for package in ("taskcommand", "datastep"):
+                relative = Path("odin") / package
+                shutil.copytree(ROOT / relative, scratch / relative, ignore=shutil.ignore_patterns("proofs", "*_test.odin"))
+            runner = Path("tests/task_command/replay")
+            shutil.copytree(ROOT / runner, scratch / runner)
+            (scratch / SOURCE).write_bytes(original.replace(TRAVERSAL, b"for gate in ledger.gates {"))
+            binary = scratch / "replay-mutant"
+            run("build", ["odin", "build", scratch / runner, "-vet", check_modes.tool(), f"-out:{binary}"])
+
+            mutant = [r.copy() for r in expected]
+            mutant[1][7] = "1"
+            mutant[2][0], mutant[2][1], mutant[2][7], mutant[2][11], mutant[2][12] = "succeeded", "4", "1", "1", "None"
+            require(replay_rows("mutant", binary) == mutant, "mutant survived or diverged at an unexpected column or step")
     require((ROOT / SOURCE).read_bytes() == original, "the original production bytes changed")
-    print("Latest gate mutant diverged at step 1 (clearance), then applied a forbidden decision at step 2.")
+    if faults:
+        print("Latest gate mutant diverged at step 1 (clearance), then applied a forbidden decision at step 2.")

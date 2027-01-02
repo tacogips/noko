@@ -8,6 +8,7 @@ import tempfile
 import sys
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -34,6 +35,9 @@ MISMATCHES = {
 
 
 def verify():
+    faults = fault_controls.wanted("test:runstate", [
+        (name, HERE / path, old) for name, (path, old, *_) in CASES.items()
+    ])
     out = Path(tempfile.mkdtemp(prefix="runstate-kernel.", dir=ROOT / ".raven"))
     print(out, flush=True)
 
@@ -126,7 +130,7 @@ def verify():
         probe.write_text(json.dumps(obj))
         if expected not in run(label, out/"none-clean", probe, code=1).decode():
             raise ValueError("wrong rejection "+label)
-    for name, (path, old, new, case, step, op) in CASES.items():
+    for name, (path, old, new, case, step, op) in CASES.items() if faults else ():
         trace = out/(case+"_run.itf.json")
         baseline(name+"-pristine", trace)
         source = stage/path

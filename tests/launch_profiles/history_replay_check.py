@@ -24,6 +24,8 @@ import scheduler  # noqa: E402
 import scheduler_checks  # noqa: E402
 
 ROOT = sources.ROOT
+sys.path.append(str(ROOT / "scripts"))
+import fault_controls  # noqa: E402
 MODEL = ROOT / "odin/runhost/profile_history.qnt"
 CONSUMER = "tests/launch_profiles/history_replay"
 WITNESSES = ("read_run", "control_run", "live_run", "receipt_run", "history_run", "lock_run", "plan_run",
@@ -128,6 +130,9 @@ def build_fixtures(base, legacy, current):
 
 def main():
     need(len(sys.argv) == 2, "usage: history_replay_check.py ABSOLUTE_WORK_DIR")
+    faults = fault_controls.wanted("verify:cli-matrix", [
+        (name, rel, old) for name, (rel, old, *_) in MUTANTS.items()
+    ])
     work = Path(os.path.realpath(tempfile.mkdtemp(prefix="history-replay-", dir=sys.argv[1])))
     legacy = hf.legacy_writer(work)
     current = sources.build(ROOT / "odin/cmd/noko", work / "noko-current", "-define:RUNHOST_DRIVER=true")
@@ -184,7 +189,7 @@ def main():
     res = run([binary, traces["read_run"]], env=dict(os.environ, HISTORY_FIXTURES=str(empty)))
     need(res.returncode == 1 and "kind ACTION_REJECTED" in res.stderr, f"missing fixture: {res.stderr}")
 
-    for name, (rel, old, new, witness, step) in MUTANTS.items():
+    for name, (rel, old, new, witness, step) in MUTANTS.items() if faults else ():
         tree = sources.reader_tree(work / name, [(rel, old, new)], extra=(CONSUMER,))
         mutant = sources.build(tree / CONSUMER, work / f"mutant-{name}")
         res = replay(mutant, traces[witness])
@@ -195,7 +200,7 @@ def main():
         print(f"ok: mutant {name} rejected", flush=True)
 
     probes(work)
-    print(f"checked={len(WITNESSES) + len(MUTANTS) + 4} failures=0")
+    print(f"checked={len(WITNESSES) + (len(MUTANTS) if faults else 0) + 4} failures=0")
 
 
 main()

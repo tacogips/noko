@@ -30,6 +30,7 @@ import harness  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 from check import Box, equal, number, private, require, run_parts  # noqa: E402
 from held import strict_object, strict_value  # noqa: E402
 
@@ -151,19 +152,21 @@ def require_removed(result, revision):
 
 
 def model(replay, directory):
+    rule = "not(e.shown) and x.asked != e.key }"
+    faults = fault_controls.wanted("verify:app-instances", [("model rule", check.ROOT / check.MODELS["ask"][0], rule)])
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, mode=0o700)
     traces = check.traces_of("ask", directory / "ask")
     check.replay(replay, traces, ignored="none")
 
     # A screen that asks again for the key it has asked for must be caught.
-    text = (check.ROOT / check.MODELS["ask"][0]).read_text()
-    rule = "not(e.shown) and x.asked != e.key }"
-    equal(text.count(rule), 1, "the rule to replace")
-    mutant = directory / "ask.qnt"
-    mutant.write_text(text.replace(rule, "not(e.shown) }"))
-    check.seeded(directory, mutant, reposts_answered_key)
-    print("model: traces replayed and the repeated request violates safe", flush=True)
+    if faults:
+        text = (check.ROOT / check.MODELS["ask"][0]).read_text()
+        equal(text.count(rule), 1, "the rule to replace")
+        mutant = directory / "ask.qnt"
+        mutant.write_text(text.replace(rule, "not(e.shown) }"))
+        check.seeded(directory, mutant, reposts_answered_key)
+        print("model: traces replayed and the repeated request violates safe", flush=True)
     create_model(directory)
 
 

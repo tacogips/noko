@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 os.chdir(ROOT)
 RUN = run_dir(ROOT) / "doctorstorage-check"
@@ -27,6 +28,10 @@ NAMED = ["wrong_scope", "link", "missing_stat", "interrupted", "depth_boundary",
          "duplicate", "overflow", "refusal", "completion", "zero_top"]
 MUTANTS = {"ties": "tie", "charge": "depth_boundary", "drop": "completion", "wrap": "overflow",
            "visible": "completion"}
+
+faults = fault_controls.wanted("verify:doctor-storage", fault_controls.defines(
+    "DS_MUTANT", MUTANTS, "odin/doctorstorage/replay"))
+
 COUNTER = [0]
 
 
@@ -118,10 +123,11 @@ corrupt = json.loads((traces / "completion_run.itf.json").read_text())
 corrupt["states"][-1]["s"]["total"] = {"#bigint": "20"}
 (RUN / "wrong-total.itf.json").write_text(json.dumps(corrupt))
 run("replay-negative", [replay, RUN / "wrong-total.itf.json"], expect=1, contains=["STATE_MISMATCH", "total"])
-for mutant, witness in MUTANTS.items():
-    exe = build(f"mutant-{mutant}", f"-define:DS_MUTANT={mutant}")
-    run(f"mutant-{mutant}-diverges", [exe, traces / f"{witness}_run.itf.json"], expect=1,
-        contains=["STATE_MISMATCH"])
+if faults:
+    for mutant, witness in MUTANTS.items():
+        exe = build(f"mutant-{mutant}", f"-define:DS_MUTANT={mutant}")
+        run(f"mutant-{mutant}-diverges", [exe, traces / f"{witness}_run.itf.json"], expect=1,
+            contains=["STATE_MISMATCH"])
 run("replay-restored", [replay, *named])
 
 # Real executables: checked and optimized.

@@ -36,6 +36,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from local_quint import verify as verify_quint  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 PKG = ROOT / "odin/searchcli"
 TESTS = ROOT / "tests/searchcli"
 HAKO = ROOT / "vendor/hako"
@@ -51,6 +52,8 @@ FAILS = []
 
 
 def main():
+    faults = fault_controls.wanted("verify:search-operator", fault_controls.defines(
+        "SEARCHCLI_MUTANT", CONTROLS, "odin/searchcli"))
     os.chdir(ROOT)
     noko = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else check_modes.noko()
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
@@ -125,11 +128,12 @@ def main():
     for mode in check_modes.select(("none", "speed")):
         run("unit-" + mode, ["odin", "test", PKG, "-vet", f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                              "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{mode}"], env=env)
-    for mutant, (test, _) in CONTROLS.items():
-        text = run("unit-control-" + mutant,
-                   ["odin", "test", PKG, "-vet", "-o:none", f"-define:SEARCHCLI_MUTANT={mutant}",
-                    "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{mutant}"], expect_fail=True, env=env)
-        require(test in text, f"control {mutant} did not fail {test}")
+    if faults:
+        for mutant, (test, _) in CONTROLS.items():
+            text = run("unit-control-" + mutant,
+                       ["odin", "test", PKG, "-vet", "-o:none", f"-define:SEARCHCLI_MUTANT={mutant}",
+                        "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{mutant}"], expect_fail=True, env=env)
+            require(test in text, f"control {mutant} did not fail {test}")
     # Additive helpers in the shared packages keep their own suites green.
     for pkg in ("odin/retrieval", "odin/operator"):
         run("unit-" + pkg.split("/")[-1], ["odin", "test", pkg, "-vet", "-o:none",
@@ -166,26 +170,27 @@ def main():
     clean = work / "replay-clean"
     run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
-    for mutant, (_, field) in CONTROLS.items():
-        binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
-                                         f"-define:SEARCHCLI_MUTANT={mutant}", f"-out:{binary}"])
-        failing = None
-        for trace in traces:
-            log = evidence / f"control-{mutant}-{trace.stem}.log"
-            with log.open("x") as output:
-                result = subprocess.run([str(binary), str(trace)], stdout=output, stderr=subprocess.STDOUT,
-                                        env=dict(os.environ, RAVEN_RUN_DIR=str(work)), timeout=900)
-            if result.returncode != 0 and field in log.read_text(errors="replace"):
-                failing = trace
-                break
-        require(failing is not None, f"control {mutant} never failed the {field} comparison")
-        minimized = evidence / f"minimized-{mutant}.itf.json"
-        run("shrink-" + mutant, [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", binary],
-            env={"RAVEN_RUNNER_BIN": str(binary), "RAVEN_RUN_DIR": str(work)})
-        run("minimized-" + mutant + "-fails", [binary, minimized], expect_fail=True, env={"RAVEN_RUN_DIR": str(work)})
-        run("minimized-" + mutant + "-clean", [clean, minimized], env={"RAVEN_RUN_DIR": str(work)})
-        summary.setdefault("controls", {})[mutant] = {"trace": failing.name, "minimized": str(minimized.relative_to(ROOT))}
+    if faults:
+        for mutant, (_, field) in CONTROLS.items():
+            binary = work / ("replay-" + mutant)
+            run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
+                                             f"-define:SEARCHCLI_MUTANT={mutant}", f"-out:{binary}"])
+            failing = None
+            for trace in traces:
+                log = evidence / f"control-{mutant}-{trace.stem}.log"
+                with log.open("x") as output:
+                    result = subprocess.run([str(binary), str(trace)], stdout=output, stderr=subprocess.STDOUT,
+                                            env=dict(os.environ, RAVEN_RUN_DIR=str(work)), timeout=900)
+                if result.returncode != 0 and field in log.read_text(errors="replace"):
+                    failing = trace
+                    break
+            require(failing is not None, f"control {mutant} never failed the {field} comparison")
+            minimized = evidence / f"minimized-{mutant}.itf.json"
+            run("shrink-" + mutant, [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", binary],
+                env={"RAVEN_RUNNER_BIN": str(binary), "RAVEN_RUN_DIR": str(work)})
+            run("minimized-" + mutant + "-fails", [binary, minimized], expect_fail=True, env={"RAVEN_RUN_DIR": str(work)})
+            run("minimized-" + mutant + "-clean", [clean, minimized], env={"RAVEN_RUN_DIR": str(work)})
+            summary.setdefault("controls", {})[mutant] = {"trace": failing.name, "minimized": str(minimized.relative_to(ROOT))}
     run("replay-clean-final", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
 
     # --- built binaries: debug and speed, discovery, fixtures ------------------------------

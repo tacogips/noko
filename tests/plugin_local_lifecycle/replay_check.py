@@ -11,6 +11,9 @@ import pathlib
 import subprocess
 import sys
 
+sys.path.append(str(pathlib.Path(__file__).resolve().parents[2] / "scripts"))
+import fault_controls  # noqa: E402
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 MODEL = ROOT / "odin" / "pluginregistry" / "lifecycle.qnt"
 RUNS = {"install_run", "link_run", "update_run", "elevate_run", "trust_run", "unlink_run",
@@ -25,10 +28,12 @@ def run(args, cwd=None):
 
 
 def main():
+    faults = fault_controls.wanted("verify:local-plugin-lifecycle", fault_controls.defines(
+        "PLUGINREGISTRY_MUTANT", MUTANTS, "odin/pluginregistry"))
     work = pathlib.Path(sys.argv[1]).resolve()
     replay = pathlib.Path(sys.argv[2]).resolve()
     mutants = dict(item.split("=", 1) for item in sys.argv[3:])
-    if set(mutants) != set(MUTANTS):
+    if faults and set(mutants) != set(MUTANTS):
         sys.exit(f"expected mutant builds {sorted(MUTANTS)}")
     out = work / "lifecycle-itf"
     out.mkdir(parents=True, exist_ok=True)
@@ -58,7 +63,7 @@ def main():
         res = run([replay, traces[name]], cwd=work)
         report(res.returncode == 0 and "leaks=0 bad_frees=0" in res.stdout, f"replay {name}",
                res.stdout + res.stderr)
-    for mutant, (name, step) in sorted(MUTANTS.items()):
+    for mutant, (name, step) in sorted(MUTANTS.items()) if faults else ():
         binary = pathlib.Path(mutants[mutant]).resolve()
         res = run([binary, traces[name]], cwd=work)
         text = res.stdout + res.stderr

@@ -44,6 +44,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from odin_paths import build_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 from quint_version import pinned_quint_version  # noqa: E402
 from trace_refusals import REFUSALS, capture, verdict as refusal_verdict  # noqa: E402
 
@@ -312,6 +313,9 @@ class Check:
              'case .Incoming: return {"wrong-prompt",""}, {}',
              [("prompt", "hi", "wrong-prompt")]),
         ]
+        if not fault_controls.wanted("test:planhost", [
+                (name, ROOT / "odin" / rel, old) for name, _, _, rel, old, *_ in cases]):
+            return
         work = self.work / "mutants"
         base = work / "odin" / "planhost"
         work.mkdir(parents=True, exist_ok=True)

@@ -2,9 +2,16 @@
 import argparse
 from functools import partial
 from pathlib import Path
+import sys
 
 from check import (Case, HERE, READ_POLICY_CUTS, ROOT, absolute_private, cdhash, cross_consent,
                    notification_read_release, require, revoked, signed_fixture, suspended_cancel)
+
+
+sys.path.append(str(ROOT / "scripts"))
+import fault_controls  # noqa: E402
+
+MUTANTS = {"apple_skip_final_grant": revoked, "apple_audio_call_grant": cross_consent}
 
 
 def main():
@@ -23,6 +30,10 @@ def main():
     parser.add_argument("--clean-host", type=Path)
     parser.add_argument("--only", choices=controls, action="append", help="run only the selected mutant control")
     args = parser.parse_args()
+    faults = fault_controls.wanted("verify:apple-effects", fault_controls.defines(
+        "APPLE_MUTANT", controls, "odin/connectors/apple"))
+    if not faults:
+        return
     folder = absolute_private(args.folder)
     package = HERE / "consumer" if args.consumer else ROOT / "odin/cmd/noko"
     if args.clean_host:

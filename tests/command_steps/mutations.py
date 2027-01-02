@@ -24,6 +24,7 @@ sys.path.append(str(ROOT / "tests" / "command_steps"))
 from children import run_jobs  # noqa: E402
 sys.path.append(str(ROOT / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 import mutation_unit  # noqa: E402
 from mutation_work import claim_work  # noqa: E402
 
@@ -527,6 +528,11 @@ def run_suite(suite, usage, controls, stage_copy, argv):
         if logs.is_relative_to(work):
             sys.exit("log directory refused, it is inside the work directory: %s" % logs)
     print("%s mutation logs: %s" % (suite, logs), flush=True)
+    rows = [(f"{name} {n}", file, old)
+            for name, edits, *_ in map(edits_of, controls)
+            for n, (file, old, _new) in enumerate(edits)]
+    if not fault_controls.wanted("verify:" + suite.replace("_", "-"), rows):
+        sys.exit(0)
     problems = run_controls(work, controls, stage_copy, logs)
     for p in problems:
         print("FAIL " + p)

@@ -13,6 +13,7 @@ import types
 import check
 import evidence
 import mutants
+import fault_controls  # noqa: E402
 import write_check
 from source import altered, calls, code, procedure_lines
 
@@ -177,4 +178,7 @@ if __name__ == "__main__":
     bearer_stub()
     upload_path_stub()
     echoed_address_stub()
-    mutants.control(Path(sys.argv[1]).resolve(), MUTANTS, write_check.CASES)
+    mutants.evidence.self_test()
+    if fault_controls.wanted("verify:gdocs-write", fault_controls.defines(
+            "GDOCS_MUTANT", MUTANTS, "odin/connectors/googledocs")):
+        mutants.control(Path(sys.argv[1]).resolve(), MUTANTS, write_check.CASES)

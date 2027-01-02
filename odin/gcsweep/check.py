@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 import noko_children  # noqa: E402
 
 os.chdir(ROOT)
@@ -30,6 +31,9 @@ PROOF = "odin/gcsweep/proofs/GcSweep.lean"
 NAMED = ["boundary", "stale", "busy", "pinned", "grace", "preview", "retry", "unverified", "cap",
          "limit", "survey"]
 SEED = "12345"
+faults = fault_controls.wanted("verify:gc-sweep", [
+    ("identity", "odin/gcsweep/decide.odin", "#config(GCSWEEP_MUTANT_IDENTITY,"),
+])
 COUNTER = [0]
 PURE_DEFINES = ()
 READER_DEFINES = ("-define:GCSWEEP_FAULTS=true",)
@@ -151,13 +155,14 @@ corrupt["states"][-1]["s"]["verdict"] = "committed"
 (RUN / "wrong-verdict.itf.json").write_text(json.dumps(corrupt))
 run("replay-negative", [replay, RUN / "wrong-verdict.itf.json"], expect=1,
     contains=["STATE_MISMATCH", "verdict"])
-mutant = build("mutant-identity", "-define:GCSWEEP_MUTANT_IDENTITY=true")
-run("mutant-identity-diverges", [mutant, traces / "stale_run.itf.json"], expect=1,
-    contains=["STATE_MISMATCH", "verdict"])
-kept = RUN / f"mutant-identity-seed-{SEED}.itf.json"
-shutil.copyfile(traces / "stale_run.itf.json", kept)
-print(f"mutant trace retained: {kept}", flush=True)
-run("replay-restored", [replay, *named])
+if faults:
+    mutant = build("mutant-identity", "-define:GCSWEEP_MUTANT_IDENTITY=true")
+    run("mutant-identity-diverges", [mutant, traces / "stale_run.itf.json"], expect=1,
+        contains=["STATE_MISMATCH", "verdict"])
+    kept = RUN / f"mutant-identity-seed-{SEED}.itf.json"
+    shutil.copyfile(traces / "stale_run.itf.json", kept)
+    print(f"mutant trace retained: {kept}", flush=True)
+    run("replay-restored", [replay, *named])
 
 # Real executables, checked and optimized.
 binaries = []

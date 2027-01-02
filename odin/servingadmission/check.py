@@ -28,6 +28,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -38,6 +39,18 @@ DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 SEED = "12345"
 TESTS = 10
 FAILURES = []
+MUTANTS = {
+    "stale_ack": "stale_generation",
+    "wrong_counts": "close_blocks_start",
+    "late_expiry": "lease_expiry_edge",
+    "unchecked_start": "close_blocks_start",
+    "second_read": "close_blocks_start",
+    "eof_survival": "eof",
+    "old_slot_release": "duplicate_and_wrong_ticket",
+}
+
+faults = fault_controls.wanted("verify:service-generation", fault_controls.defines(
+    "SA_MUTANT", MUTANTS, "odin/servingadmission/replay"))
 COUNTER = [0]
 
 
@@ -218,18 +231,9 @@ if exe:
 
     # 7. Built mutants. Each must build, then diverge from the one trace that exercises it. Divergences
     # are kept with their seed under the run directory as regression material.
-    MUTANTS = {
-        "stale_ack": "stale_generation",
-        "wrong_counts": "close_blocks_start",
-        "late_expiry": "lease_expiry_edge",
-        "unchecked_start": "close_blocks_start",
-        "second_read": "close_blocks_start",
-        "eof_survival": "eof",
-        "old_slot_release": "duplicate_and_wrong_ticket",
-    }
     kept = RUN / "divergences"
     kept.mkdir()
-    for mutant, witness in MUTANTS.items():
+    for mutant, witness in MUTANTS.items() if faults else ():
         mutant_exe = build_replay(mutant, mutant)
         if not mutant_exe:
             continue  # a build error is a failure, never a rejection

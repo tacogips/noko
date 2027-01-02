@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -31,6 +32,35 @@ RUN = run_dir(ROOT) / "operator-discovery-quint"
 RUN.mkdir()
 SPEC = "odin/operator/discovery.qnt"
 FAILURES = []
+MUTANTS = {
+    "swapped_mounts": "events_models",
+    "shifted_lineage": "lineage",
+    "dropped_launch": "resume",
+    "writable_read": "diff",
+    "diff_64k": "diff",
+    "writable_inspect": "worker",
+    "launching_reconcile": "workflow_reconcile",
+    "shifted_storage": "storage",
+    "writable_get": "storage",
+    "storage_grant": "storage",
+    "storage_limit": "storage",
+    "dropped_reconcile_write": "reconcile",
+    "dropped_hook_listen": "hook",
+    "swapped_additions": "reconcile_hook",
+    "weak_reconcile_bound": "reconcile",
+    "weak_hook_bound": "hook",
+    "writable_query": "search_index",
+    "routine_grant": "routine",
+    "swapped_service": "service",
+    "writable_service_discover": "service",
+    "dropped_service_listen": "service",
+    "service_serve_grant": "service",
+    "weak_service_bound": "service",
+    "dropped_key_list_write": "key_list",
+    "dropped_client_network": "client",
+}
+faults = fault_controls.wanted("verify:discovery", fault_controls.defines(
+    "OP_MUTANT", MUTANTS, 'odin/operator/replay'))
 COUNTER = [0]
 
 
@@ -322,34 +352,7 @@ if exe:
     reject("m-storage-limit.tsv", "\n".join([stored[0], "\t".join(put[:10] + [put[10][:-1]])]) + "\n", "MISMATCH")
 
 # 5. Targeted production mutants: each must build, then diverge on traces the original passes.
-MUTANTS = {
-    "swapped_mounts": "events_models",
-    "shifted_lineage": "lineage",
-    "dropped_launch": "resume",
-    "writable_read": "diff",
-    "diff_64k": "diff",
-    "writable_inspect": "worker",
-    "launching_reconcile": "workflow_reconcile",
-    "shifted_storage": "storage",
-    "writable_get": "storage",
-    "storage_grant": "storage",
-    "storage_limit": "storage",
-    "dropped_reconcile_write": "reconcile",
-    "dropped_hook_listen": "hook",
-    "swapped_additions": "reconcile_hook",
-    "weak_reconcile_bound": "reconcile",
-    "weak_hook_bound": "hook",
-    "writable_query": "search_index",
-    "routine_grant": "routine",
-    "swapped_service": "service",
-    "writable_service_discover": "service",
-    "dropped_service_listen": "service",
-    "service_serve_grant": "service",
-    "weak_service_bound": "service",
-    "dropped_key_list_write": "key_list",
-    "dropped_client_network": "client",
-}
-for mutant, trace in MUTANTS.items():
+for mutant, trace in MUTANTS.items() if faults else ():
     mexe = RUN / f"replay-mutant-{mutant}"
     built, _ = run(f"mutant-build-{mutant}", ["odin", "build", "odin/operator/replay", *check_modes.plain(), "-vet", "-vet-packages:main,operator",
                                               f"-define:OP_MUTANT={mutant}", f"-out:{mexe}"])
@@ -359,7 +362,7 @@ for mutant, trace in MUTANTS.items():
     ok, out = run(f"mutant-diverges-{mutant}", [mexe, *[tsv / f"{n}.tsv" for n in names]], expect=(1,))
     require("MISMATCH" in out, f"mutant {mutant} did not report an observable mismatch")
 # The unperturbed replay accepts the worker trace again after its mutant diverged.
-if "none" in exes:
+if faults and "none" in exes:
     run("replay-restored-worker", [exes["none"], tsv / "worker.tsv"])
     run("replay-restored-storage", [exes["none"], tsv / "storage.tsv"])
     run("replay-restored-additions", [exes["none"], *[tsv / f"{n}.tsv" for n in ("reconcile", "hook", "search_index", "routine", "deliverable", "hierarchy", "workflow_reconcile", "service", "key_list", "client")]])

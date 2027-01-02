@@ -14,6 +14,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parent))
 import seeded  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[1] / "web_editor"))
@@ -699,7 +700,19 @@ def check_epub_pin(run, require):
     require(dirty.strip() == "", "pinned checkout has local changes:\n" + dirty)
 
 
+@fault_controls.rehearsal
+def check_seeded_judgments(work):
+    require(len(UNIT_CONTROLS) == 4, "four pure mutants")
+    seeded.check_controls(work, PKG, "ANYDOC_MUTANT", "anydoc", UNIT_CONTROLS, UNIT_AUTHENTIC, UNIT_NEAR)
+
+
 def main():
+    faults = fault_controls.wanted("verify:anydoc", [
+        *fault_controls.defines("ANYDOC_MUTANT", dict.fromkeys(
+            [*UNIT_CONTROLS, *PHASE_CONTROLS, "group_ok", "early_leaf"]), PKG),
+        ("Lean false example", PKG / "proofs/Anydoc.lean", "end Anydoc"),
+        ("Lean renamed theorem", PKG / "proofs/Anydoc.lean", "theorem charge_some "),
+    ])
     os.chdir(ROOT)
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
     if not scratch_root:
@@ -785,16 +798,17 @@ def main():
     for banned in ("sorry", "admit", "axiom", "native_decide", "partial"):
         require(re.search(r"\b" + banned + r"\b", code) is None, "proof uses " + banned)
     run("lean", [ROOT / ".raven/raven", "lean", "prove", lean])
-    proof_controls(run, [ROOT / ".raven/raven", "lean", "prove"], lean, fresh_dir("lean-false"))
+    if faults:
+        proof_controls(run, [ROOT / ".raven/raven", "lean", "prove"], lean, fresh_dir("lean-false"))
 
     # ---- unit tests of the pure package, both modes, bad memory fatal ------------------------
     for mode in check_modes.select(("none", "speed")):
         unit(run, "pure-" + mode, ["odin", "test", PKG, "-vet", f"-o:{mode}",
                                    "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
                                    f"-out:{work}/pure-{mode}"], seeded.test_count(PKG))
-    require(len(UNIT_CONTROLS) == 4, "four pure mutants")
-    seeded.check_controls(work, PKG, "ANYDOC_MUTANT", "anydoc", UNIT_CONTROLS, UNIT_AUTHENTIC, UNIT_NEAR)
-    seeded.controls(seeded.launcher(evidence, ROOT, summary["steps"]), work, PKG, "ANYDOC_MUTANT", "anydoc", UNIT_CONTROLS)
+    check_seeded_judgments(work)
+    if faults:
+        seeded.controls(seeded.launcher(evidence, ROOT, summary["steps"]), work, PKG, "ANYDOC_MUTANT", "anydoc", UNIT_CONTROLS)
 
     # ---- in-package seams of the local adapter: page writer, bounded allocator, reader codes --------
     # (@(test) procedures in _test.odin files; the production closure above forbids them.)
@@ -816,20 +830,21 @@ def main():
         private, public = prepare(work, label, fixtures)
         consumer_clean(run, "consumer-run-" + label, [binary, private, public, TESTS])
     # The same real files with the seeded permission defect must be caught by the consumer.
-    mutant_bin = work / "consumer-mutant"
-    run("consumer-build-group_ok", ["odin", "build", TESTS / "consumer", "-vet", "-vet-packages:main,anydoc,local",
-                                    check_modes.tool(), "-define:ANYDOC_MUTANT=group_ok", f"-out:{mutant_bin}"])
-    private, public = prepare(work, "mutant", fixtures)
-    consumer_caught(run, "consumer-run-group_ok", [mutant_bin, private, public, TESTS], GROUP_OK_RECORD)
+    if faults:
+        mutant_bin = work / "consumer-mutant"
+        run("consumer-build-group_ok", ["odin", "build", TESTS / "consumer", "-vet", "-vet-packages:main,anydoc,local",
+                                        check_modes.tool(), "-define:ANYDOC_MUTANT=group_ok", f"-out:{mutant_bin}"])
+        private, public = prepare(work, "mutant", fixtures)
+        consumer_caught(run, "consumer-run-group_ok", [mutant_bin, private, public, TESTS], GROUP_OK_RECORD)
 
-    # A stat of the first name before the batch is admitted changes neither the
-    # rejection nor the empty batch; only the observer of a hook build sees it.
-    early_bin = work / "consumer-early-leaf"
-    run("consumer-build-early_leaf", ["odin", "build", TESTS / "consumer", "-vet", "-vet-packages:main,anydoc,local",
-                                      check_modes.tool(), "-define:ANYDOC_HOOKS=true", "-define:ANYDOC_MUTANT=early_leaf",
-                                      f"-out:{early_bin}"])
-    private, public = prepare(work, "early-leaf", fixtures)
-    consumer_caught(run, "consumer-run-early_leaf", [early_bin, private, public, TESTS], EARLY_LEAF_RECORD)
+        # A stat of the first name before the batch is admitted changes neither the
+        # rejection nor the empty batch; only the observer of a hook build sees it.
+        early_bin = work / "consumer-early-leaf"
+        run("consumer-build-early_leaf", ["odin", "build", TESTS / "consumer", "-vet", "-vet-packages:main,anydoc,local",
+                                          check_modes.tool(), "-define:ANYDOC_HOOKS=true", "-define:ANYDOC_MUTANT=early_leaf",
+                                          f"-out:{early_bin}"])
+        private, public = prepare(work, "early-leaf", fixtures)
+        consumer_caught(run, "consumer-run-early_leaf", [early_bin, private, public, TESTS], EARLY_LEAF_RECORD)
 
     # A changed golden byte must fail the driver.
     shadow = work / "tests-shadow"
@@ -876,7 +891,7 @@ def main():
     run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     replay_clean(run, "replay-clean", clean, traces, env)
     input_controls(run, clean, evidence / "stop_run.itf.json", work, env)
-    for mutant, (witness, step, action, wanted, got) in PHASE_CONTROLS.items():
+    for mutant, (witness, step, action, wanted, got) in PHASE_CONTROLS.items() if faults else ():
         binary = work / ("replay-" + mutant)
         run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
                                          f"-define:ANYDOC_MUTANT={mutant}", f"-out:{binary}"])
@@ -886,13 +901,15 @@ def main():
         replay_clean(run, "replay-control-" + mutant + "-clean", clean, [trace], env)
     # A changed expectation in a real trace is rejected by the clean build.
     changed_expectation(run, clean, evidence / "continue_run.itf.json", work, env)
-    replay_clean(run, "replay-clean-final", clean, traces, env)
+    if faults:
+        replay_clean(run, "replay-clean-final", clean, traces, env)
 
     # ---- pristine rerun of the proof and the unit tests after every control -----------------------------
-    run("lean-final", [ROOT / ".raven/raven", "lean", "prove", lean])
-    unit(run, "pure-final", ["odin", "test", PKG, "-vet", check_modes.tool(),
-                             "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
-                             f"-out:{work}/pure-final"], seeded.test_count(PKG))
+    if faults:
+        run("lean-final", [ROOT / ".raven/raven", "lean", "prove", lean])
+        unit(run, "pure-final", ["odin", "test", PKG, "-vet", check_modes.tool(),
+                                 "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
+                                 f"-out:{work}/pure-final"], seeded.test_count(PKG))
     summary["coverage"] = {"witnesses": witness_count, "seeds": SEEDS, "steps_per_seed": STEPS}
     # The witnesses replay the unchanged batch state machine only. EPUB parsing, native
     # allocation, Unicode and the admission prices are held by the consumer, the in-package

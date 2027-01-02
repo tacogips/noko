@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 sys.path.append(str(ROOT / "tests"))
 import owned  # noqa: E402
 import native_tests  # noqa: E402
@@ -93,16 +94,25 @@ def text(value):
     return str(value)
 
 
+ANSWER_GUARD = " && v.needsAnswer && v.revisionSame"
+
+
 def model_and_replay(work, logs):
+    faults = fault_controls.wanted("verify:graphql-answer-task", [
+        ("Lean revision", PROOF, ANSWER_GUARD),
+        *fault_controls.defines("TASKHANDOVER_MUTANT", (MUTANT,), "odin/taskhandover"),
+    ])
+
     source = PROOF.read_text()
     if re.search(r"\b(sorry|axiom)\b", source):
         sys.exit("FAIL the proof uses sorry or axiom")
     must("lean", [".raven/raven", "lean", "prove", PROOF], logs)
-    broken = work / "Broken.lean"
-    broken.write_text(source.replace(" && v.needsAnswer && v.revisionSame", " && v.needsAnswer"))
-    if broken.read_text() == source:
-        sys.exit("FAIL the proof control changed nothing")
-    must("lean-control", [".raven/raven", "lean", "prove", broken], logs, expect=1)
+    if faults:
+        broken = work / "Broken.lean"
+        broken.write_text(source.replace(ANSWER_GUARD, " && v.needsAnswer"))
+        if broken.read_text() == source:
+            sys.exit("FAIL the proof control changed nothing")
+        must("lean-control", [".raven/raven", "lean", "prove", broken], logs, expect=1)
 
     must("quint-check", [".raven/raven", "quint", "check", MODEL], logs)
     must("quint-invariant", ["quint", "run", MODEL, "--invariant=inv", "--max-samples=2000", "--max-steps=12",
@@ -121,16 +131,21 @@ def model_and_replay(work, logs):
         if len(steps[name]) < 2:
             sys.exit(f"FAIL witness {name} records no step")
 
-    for mutant in ("", MUTANT):
+    def replay(mutant=""):
         binary = work / f"replay-{mutant or 'baseline'}"
         define = [f"-define:TASKHANDOVER_MUTANT={mutant}"] if mutant else []
         must(f"replay-build-{mutant or 'baseline'}",
-             ["odin", "build", REPLAY, "-vet", "-vet-packages:main,taskhandover", *check_modes.plain(), *define, f"-out:{binary}"], logs)
-        codes = {n: subprocess.run([str(binary), *s], capture_output=True, timeout=60).returncode
-                 for n, s in steps.items()}
-        if not mutant and any(codes.values()):
-            sys.exit(f"FAIL baseline replay: {codes}")
-        if mutant and (codes["staleRevisionTest"] != 1 or any(c not in (0, 1) for c in codes.values())):
+             ["odin", "build", REPLAY, "-vet", "-vet-packages:main,taskhandover", *check_modes.plain(), *define,
+              f"-out:{binary}"], logs)
+        return {name: subprocess.run([str(binary), *witness], capture_output=True, timeout=60).returncode
+                for name, witness in steps.items()}
+
+    codes = replay()
+    if any(codes.values()):
+        sys.exit(f"FAIL baseline replay: {codes}")
+    if faults:
+        codes = replay(MUTANT)
+        if codes["staleRevisionTest"] != 1 or any(code not in (0, 1) for code in codes.values()):
             sys.exit(f"FAIL the revision mutant did not diverge on its stale witness: {codes}")
 
 

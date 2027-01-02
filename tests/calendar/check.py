@@ -29,6 +29,9 @@ from evidence import (arguments, collect, credit, equal, form_pairs, hand, priva
 from pki import Pki  # noqa: E402
 from server import Server, reply  # noqa: E402
 
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import fault_controls  # noqa: E402
+
 API, TOKEN_HOST = "www.googleapis.com", "oauth2.googleapis.com"
 PROCESS_LIMIT = 1800
 P = "https://www.googleapis.com/auth/"
@@ -700,6 +703,8 @@ def run_cases(driver, noko, directory, names=None):
 
 
 def model(replay, directory):
+    rule = 'Set("unreached", "limited")'
+    faults = fault_controls.wanted("verify:calendar", [("model rule", ROOT / "odin/connectors/calendar/change.qnt", rule)])
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, mode=0o700)
     source = ROOT / "odin/connectors/calendar/change.qnt"
@@ -723,16 +728,16 @@ def model(replay, directory):
     subprocess.run([str(Path(replay).resolve()), *traces], check=True, timeout=PROCESS_LIMIT)
 
     # A protocol that repeats after a change that took effect must be caught.
-    text = source.read_text()
-    rule = 'Set("unreached", "limited")'
-    equal(text.count(rule), 1, "the rule to replace")
-    mutant = directory / "change.qnt"
-    mutant.write_text(text.replace(rule, 'Set("unreached", "limited", "lost_done")'))
-    broken = quint("run", str(mutant), "--invariant=safe", "--max-samples=20000", "--max-steps=20", "--seed=12345",
-                   "--backend", "rust", "--verbosity=1", check=False)
-    require(broken.returncode != 0 and b"violation" in (broken.stdout + broken.stderr).lower(),
-            "a protocol that repeats after an applied change was not found")
-    print("model: traces replayed and the repeating protocol violates safe", flush=True)
+    if faults:
+        text = source.read_text()
+        equal(text.count(rule), 1, "the rule to replace")
+        mutant = directory / "change.qnt"
+        mutant.write_text(text.replace(rule, 'Set("unreached", "limited", "lost_done")'))
+        broken = quint("run", str(mutant), "--invariant=safe", "--max-samples=20000", "--max-steps=20", "--seed=12345",
+                       "--backend", "rust", "--verbosity=1", check=False)
+        require(broken.returncode != 0 and b"violation" in (broken.stdout + broken.stderr).lower(),
+                "a protocol that repeats after an applied change was not found")
+        print("model: traces replayed and the repeating protocol violates safe", flush=True)
 
 
 def main():

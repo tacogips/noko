@@ -6,10 +6,12 @@ import tempfile
 import sys
 sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 TESTS = Path(__file__).resolve().parent
 PACKAGE = TESTS.parent
 ROOT = PACKAGE.parents[1]
+CLEAN = ("route", "expiry", "stale")
 CASES = {
     "route": ("decode_gemini.odin", "s := Snapshot{key = key",
               "wrong := key; wrong.route = .Gemini; s := Snapshot{key = wrong",
@@ -23,6 +25,9 @@ CASES = {
 
 
 def main():
+    faults = fault_controls.wanted("test:agentquota", [
+        (name, PACKAGE / file, old) for name, (file, old, *_) in CASES.items()
+    ])
     dest = Path(tempfile.mkdtemp(dir=ROOT / ".raven", prefix="quota-controls."))
     print(dest, flush=True)
     work = dest / "odin/agentquota"
@@ -41,14 +46,14 @@ def main():
     def build(name):
         run(name + "-build", "odin", "build", work / "replay", "-vet", *check_modes.plain(), f"-out:{binary}")
 
-    traces = [TESTS / f"{case}.itf.json" for case in CASES]
-    for name, (file, old, new, step, marker, detail) in CASES.items():
+    traces = [TESTS / f"{case}.itf.json" for case in CLEAN]
+    build("clean")
+    run("clean", binary, *traces)
+    for name, (file, old, new, step, marker, detail) in CASES.items() if faults else ():
         target = work / file
         original = target.read_text()
         if original.count(old) != 1:
             raise ValueError(f"{name} mutation anchor changed")
-        build(name + "-before")
-        run(name + "-before", binary, *traces)
         try:
             target.write_text(original.replace(old, new))
             build(name + "-mutated")

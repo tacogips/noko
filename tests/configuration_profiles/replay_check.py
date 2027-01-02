@@ -12,6 +12,9 @@ import pathlib
 import subprocess
 import sys
 
+sys.path.append(str(pathlib.Path(__file__).resolve().parents[2] / "scripts"))
+import fault_controls  # noqa: E402
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 MODEL = ROOT / "odin" / "localconfig" / "profiles.qnt"
 TRACES = {"rulesTest", "staleRevisionTest", "staleProfileTest", "sameNameTest", "activeRemovalTest",
@@ -31,6 +34,8 @@ def run(args, cwd=None):
 
 
 def main():
+    faults = fault_controls.wanted("verify:configuration-profiles", fault_controls.defines(
+        "LOCALCONFIG_CATALOG_MUTANT", MUTANTS, "odin/localconfig"))
     replay = pathlib.Path(sys.argv[1]).resolve()
     mutants = pathlib.Path(sys.argv[2]).resolve()
     work = pathlib.Path(sys.argv[3]).resolve()
@@ -59,7 +64,7 @@ def main():
     for name in sorted(TRACES):
         res = run([replay, traces[name]], cwd=work)
         report(res.returncode == 0 and "leaks=0 bad_frees=0" in res.stdout, f"replay {name}", res)
-    for mutant, (trace, field) in sorted(MUTANTS.items()):
+    for mutant, (trace, field) in sorted(MUTANTS.items()) if faults else ():
         res = run([mutants / mutant, traces[trace]], cwd=work)
         text = res.stdout + res.stderr
         report(res.returncode == 1 and f"field {field}" in text, f"mutant {mutant} rejected", res)

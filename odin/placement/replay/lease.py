@@ -4,6 +4,7 @@ import re
 import shutil
 
 import check_modes
+import fault_controls
 
 WITNESSES = ("offerAndOriginTest", "expiryTakeoverRetryTest", "equalityTest", "cancellationTest")
 SEEDS = (12345, 20260)
@@ -96,6 +97,11 @@ def native_mutants(gate, pkg):
 
 
 def run(gate, pkg, audit, imports, states):
+    faults = fault_controls.wanted("verify:worker-placement", [
+        *((f"lease {name}", pkg / "lease.odin", old) for name, *_, old, new in MUTANTS),
+        *((f"native lease {name}", pkg.parent / "workerhost" / file, old)
+          for name, file, _, _, old, _ in NATIVE_MUTANTS),
+    ])
     gate.stage("worker lease")
     before = {path: (pkg / path).read_bytes() for path in FILES}
     gate.need(not imports.search(before["lease.odin"].decode()), "lease kernel imports another package")
@@ -152,7 +158,7 @@ def run(gate, pkg, audit, imports, states):
     kernel = staged / "lease.odin"
     original = kernel.read_text()
     gate.need(original.encode() == before["lease.odin"], "staged lease kernel differs")
-    for name, witness, op, dec, occurrence, field, old, new in MUTANTS:
+    for name, witness, op, dec, occurrence, field, old, new in MUTANTS if faults else ():
         trace = directed[witness]
         expected = [i for i, row in enumerate(states(trace))
                     if row["inp"]["op"] == op and row["decision"] == dec]
@@ -169,5 +175,6 @@ def run(gate, pkg, audit, imports, states):
         fields = [line.strip() for line in lines if line.strip().startswith("field ")]
         gate.need(lines[:1] == [header] and bool(fields) and fields[0].startswith(f"field {field}:"),
                   f"lease {name}: wrong mutation failure\n{output[:400]}")
-    native_mutants(gate, pkg)
+    if faults:
+        native_mutants(gate, pkg)
     gate.need(before == {path: (pkg / path).read_bytes() for path in FILES}, "lease gate changed protected sources")

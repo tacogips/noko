@@ -16,6 +16,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/memoryrecords"
@@ -48,6 +49,8 @@ def require(ok, detail):
 
 
 def main():
+    faults = fault_controls.wanted("verify:record-versions", fault_controls.defines(
+        "RECORDS_MUTANT", CONTROLS, "odin/memoryrecords"))
     os.chdir(ROOT)
     scratch = os.environ.get("RAVEN_RUN_DIR")
     if not scratch:
@@ -121,7 +124,7 @@ def main():
     clean = work / "replay-clean"
     run("replay-build-clean", ["odin", "build", REPLAY, "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces.values(), *seeded], env=replay_env)
-    for mutant, (witness, field) in CONTROLS.items():
+    for mutant, (witness, field) in CONTROLS.items() if faults else ():
         binary = work / ("replay-" + mutant)
         run("replay-build-" + mutant, ["odin", "build", REPLAY, check_modes.tool(),
                                        f"-define:RECORDS_MUTANT={mutant}", f"-out:{binary}"])

@@ -11,6 +11,9 @@ import sys
 
 import check
 
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import fault_controls  # noqa: E402
+
 MUTANTS = {
     "exec_writable": "exec_from_writable",
     "network_open": "network",
@@ -52,6 +55,9 @@ def replay_mutants(directory):
 
 
 def main():
+    if not fault_controls.wanted("verify:sandbox-run", fault_controls.defines(
+        "SANDBOX_MUTANT", [*MUTANTS, *REPLAY_MUTANTS], "odin/sandbox")):
+        return
     directory = Path(sys.argv[1]).resolve()
     directory.mkdir(parents=True, mode=0o700)
     replay_mutants(directory)

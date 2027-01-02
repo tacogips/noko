@@ -17,6 +17,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
@@ -55,6 +56,9 @@ MUTANTS = {
 
 
 def main():
+    faults = fault_controls.wanted("verify:web-console-reads", [
+        (name, "odin/webreads/webreads.odin", old) for name, (old, *_) in MUTANTS.items()
+    ])
     if not os.environ.get("RAVEN_RUN_DIR"):
         sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
     os.chdir(ROOT)
@@ -142,7 +146,7 @@ def main():
         sys.exit("Lean decision vectors are missing")
     run("replay-vectors", [replay, "vectors", *vectors])
 
-    for name, (old, new, witness) in MUTANTS.items():
+    for name, (old, new, witness) in MUTANTS.items() if faults else ():
         tree = work / f"mutant-{name}"
         for package in ("odin/webreads", "odin/envlive", REPLAY):
             (tree / package).mkdir(parents=True)

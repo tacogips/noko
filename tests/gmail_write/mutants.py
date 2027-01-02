@@ -13,6 +13,9 @@ import types
 import check
 import evidence
 
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import fault_controls  # noqa: E402
+
 # What each defect must be seen to do: {case: the observation that fails}.
 MUTANTS = {
     "flag_ignored": {"needs_the_flag": "needs_the_flag/send-message/sent"},
@@ -37,6 +40,7 @@ MUTANTS = {
 CASES = [f.__name__ for f in check.CASES if f.__name__ != "noko_cli"]
 
 
+@fault_controls.rehearsal
 def lost_answer_stub():
     """lost_answer against stubbed wires and outcomes: only the repeat of the
     lost send credits repeat_unknown. No process, file or socket."""
@@ -97,6 +101,7 @@ def lost_answer_stub():
             raise RuntimeError(f"lost answer stub: {what} gave {got}")
 
 
+@fault_controls.rehearsal
 def upload_history_stub():
     """The four cases that lose an answer, against stubbed wires that all report
     the certain status of a program that forgot the loss. Only the exact request
@@ -285,6 +290,9 @@ def main():
     lost_answer_stub()
     secrecy_stub()
     upload_history_stub()
+    if not fault_controls.wanted("verify:gmail-write", fault_controls.defines(
+        "GMAIL_WRITE_MUTANT", MUTANTS, "odin/connectors/gmailwrite", "odin/connectors/gmailcli")):
+        return
     directory = Path(sys.argv[1]).resolve()
     directory.mkdir(parents=True, mode=0o700)
     names = ["", *MUTANTS]

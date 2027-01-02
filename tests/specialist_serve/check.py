@@ -24,6 +24,7 @@ import time
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 import owned  # noqa: E402
 import verdicts  # noqa: E402
 
@@ -333,10 +334,15 @@ def native(pool):
 
 def models():
     """Invariants, witnesses, production replay and one mutant per model."""
-    table = (("model", "specialist_lifecycle", "replay", (("settle", "settle_started"),)),
-             ("service", "specialist_service", "service_replay",
-              (("late", "late_mark"), ("takeover", "unfenced_claim"))))
-    for model, module, replay_package, controls in table:
+    models = (("model", "specialist_lifecycle", "replay", ("settle",)),
+              ("service", "specialist_service", "service_replay", ("late", "takeover")))
+    mutants = {"model": (("settle", "settle_started"),),
+               "service": (("late", "late_mark"), ("takeover", "unfenced_claim"))}
+    faults = fault_controls.wanted("verify:specialist-serve", [
+        *fault_controls.defines("SPECIALIST_MUTANT", (name for _, name in mutants["model"]), f"{PKG}/replay"),
+        *fault_controls.defines("SPECIALIST_MUTANT", (name for _, name in mutants["service"]), f"{PKG}/service_replay"),
+    ])
+    for model, module, replay_package, witnesses in models:
         path = f"{PKG}/{model}.qnt"
         traces = base.RUN / f"itf-{model}"
         traces.mkdir()
@@ -348,9 +354,11 @@ def models():
         clean = base.RUN / f"replay-{model}"
         run(f"build-replay-{model}", ["odin", "build", f"{PKG}/{replay_package}", *check_modes.plain(), "-vet",
                                       f"-out:{clean}"])
-        for witness, mutant in controls:
+        for witness in witnesses:
             trace = traces / f"{witness}_run.itf.json"
             run(f"replay-{witness}", [clean, trace])
+        for witness, mutant in mutants[model] if faults else ():
+            trace = traces / f"{witness}_run.itf.json"
             broken = base.RUN / f"replay-{mutant}"
             run(f"build-{mutant}", ["odin", "build", f"{PKG}/{replay_package}", *check_modes.plain(), "-vet",
                                     f"-define:SPECIALIST_MUTANT={mutant}", f"-out:{broken}"])

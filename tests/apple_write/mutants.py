@@ -11,6 +11,7 @@ import check
 # The run is that of tests/apple_read, as are the driver and the fake Mac.
 sys.path.append(str(Path(__file__).resolve().parents[1] / "apple_read"))
 import mutation  # noqa: E402
+import fault_controls  # noqa: E402
 
 MUTANTS = {
     "unknown_as_clean": "outcome",
@@ -24,12 +25,15 @@ CASES = [f.__name__ for f in check.CASES if f.__name__ != "shipped"]
 
 
 def main():
+    mutation.validate_arguments(sys.argv[1:])
     mutation.self_test()
-    mutation.controls(
-        sys.argv[1:], MUTANTS,
-        lambda directory, name: mutation.build_driver(directory, name, check.ROOT / "tests" / "apple_read" / "driver",
-                                                      check.ROOT, check.PROCESS_LIMIT),
-        lambda driver, directory: check.run_cases(driver, driver, directory, CASES))
+    if fault_controls.wanted("verify:apple-write", fault_controls.defines(
+            "APPLE_MUTANT", MUTANTS, "odin/connectors/apple")):
+        mutation.controls(
+            sys.argv[1:], MUTANTS,
+            lambda directory, name: mutation.build_driver(directory, name, check.ROOT / "tests" / "apple_read" / "driver",
+                                                          check.ROOT, check.PROCESS_LIMIT),
+            lambda driver, directory: check.run_cases(driver, driver, directory, CASES))
 
 
 if __name__ == "__main__":

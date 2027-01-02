@@ -31,6 +31,7 @@ sys.path.insert(0, str(ROOT / "odin" / "runhost"))
 from scratch import active_run
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 SEED = 12345
 MODEL = PKG / "wait.qnt"
@@ -91,11 +92,16 @@ DIRECTED = ["answer_true_run", "answer_false_run", "pending_run", "stale_attempt
             "duplicate_park_run", "cancel_run", "cancel_after_answer_run", "ambiguous_run", "direct_dispatch_run"]
 
 
-def stage_lean():
+LEAN_ANCHOR = "phase := 2, consumes := s.consumes + 1, eligible := s.eligible + 1"
+
+
+def stage_lean(faults):
     env = {"RAVEN_LEAN_SRC": str(ROOT)}
     ok = stage("lean-prove", [RAVEN, "lean", "prove", LEAN], env=env)
+    if not faults:
+        return ok
     text = LEAN.read_text()
-    anchor = "phase := 2, consumes := s.consumes + 1, eligible := s.eligible + 1"
+    anchor = LEAN_ANCHOR
     if "MUTANT-ANCHOR answer" not in text or anchor not in text:
         return note("lean-mutant", False, "mutation anchor missing from Wait.lean") and ok
     mutant_dir = WORK / "lean-mutant"
@@ -244,13 +250,19 @@ def stage_mutants():
 
 
 def main():
+    faults = fault_controls.wanted("verify:cli-matrix", [
+        ("Lean decision", LEAN, ("MUTANT-ANCHOR answer", LEAN_ANCHOR), fault_controls.SOME),
+        *((f"{name} edit {index}", ROOT / "odin" / file, old)
+          for name, file, edits in MUTANTS for index, (old, _) in enumerate(edits, 1)),
+    ])
     if not RAVEN.exists():
         print("missing pinned .raven/raven; run the noko:raven task first")
         return 1
-    stage_lean()
+    stage_lean(faults)
     if stage_quint():
         if stage_replay():
-            stage_mutants()
+            if faults:
+                stage_mutants()
         else:
             note("mutants", False, "pristine replay failed; mutation controls cannot run")
     else:

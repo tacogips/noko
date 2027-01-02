@@ -32,6 +32,7 @@ import tempfile
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 from quint_version import pinned_quint_version  # noqa: E402
 
 sys.dont_write_bytecode = True
@@ -801,6 +802,11 @@ def main():
 
 
 def execute(args, seeds):
+    faults = fault_controls.wanted("verify:provider-transport", [
+        (f"{name} {index}", source, old)
+        for name, (_, edits) in MUTANTS.items()
+        for index, (source, old, _) in enumerate(edits)
+    ])
     default = os.environ.get("RAVEN_RUN_DIR")
     work = check_work(args.work or (default if default and Path(default).resolve().is_relative_to(
         (ROOT / ".raven").resolve()) else str(ROOT / ".raven" / "provider-transport-replay")))
@@ -835,7 +841,7 @@ def execute(args, seeds):
         if success and mode == modes[0]:
             tamper_control(next(t for t in directed if t.name == "successTest"), success[1])
     survivors = []
-    if not args.baseline_only and not failed:
+    if faults and not args.baseline_only and not failed:
         for mode in modes:
             outcome = run_mutants(mode, traces, directed, tools, run_dir, run_dir)
             report["modes"][mode]["mutants"] = outcome
@@ -852,7 +858,7 @@ def execute(args, seeds):
             s = summarize(f"{mode} restored baseline", results, traces, directed_names)
             failed |= s["unexplained"] > 0 or s["failing"] != baseline_runs[mode][1]["failing"]
             report["modes"][mode]["restored"] = s
-    elif not args.baseline_only:
+    elif faults and not args.baseline_only:
         print("mutants skipped: the baseline must agree first", flush=True)
         failed = True
     need(before_digest == sha256_tree(guarded_files()), "sources of the package or consumer changed during the run")

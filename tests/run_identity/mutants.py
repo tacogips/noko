@@ -13,6 +13,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 ORIGINAL = "return authority == .Verified && host_name == .Absent && run_name == .Absent"
 DECISION = {
     "ignore_host": ("singletonHostTest",
@@ -52,6 +53,11 @@ def replay(binary, trace):
 
 def main():
     folder, traces = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
+    if not fault_controls.wanted("verify:run-identity", [
+        *((name, "odin/runhost/reservation.odin", ORIGINAL) for name in DECISION),
+        *fault_controls.defines("RI_MUTANT", TRANSITION, "tests/run_identity/replay"),
+        ]):
+        return
     stage(folder)
     source = folder / "odin/runhost/reservation.odin"
     pristine = source.read_text()

@@ -23,6 +23,7 @@ import replay_records
 import replay_stage
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 DIRECTED = {
     "finish": "acquire contend create beforeSelect reserve stale dispatch late complete inspect",
     "interrupted": "acquire create loseAck resolve takeover dispatch complete",
@@ -246,23 +247,33 @@ def main():
         require(controls.splitlines() == ["control %s ok" % name for name in replay_control.NAMES],
                 "missing control")
 
-    # With the injected failure suppressed, both cleanup traces must be refused.
-    unarmed = binaries / "replay-unarmed"
-    run("build-replay-unarmed", "odin", "build", replay_stage.stage(evidence / "replay-unarmed-tree", armed=False),
-        "-vet", *check_modes.plain(), "-out:" + str(unarmed))
-    for key, step in (("cleanup", 3), ("pending_cleanup", 4)):
-        command = [str(unarmed), str(traces[key])]
-        refused = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                 text=True, timeout=900, cwd=fixture_cwd())
-        (evidence / ("unarmed-" + key + ".log")).write_text(refused.stdout)
-        require(replay_records.failed(refused.returncode, refused.stdout, *command, step, "lateFail", "ACTION_REJECTED"),
-                "the %s trace passes without its failed release" % key)
+    if fault_controls.wanted("test:runstore", [
+            ("unarmed replay", PACKAGE / "replay/main.odin", replay_stage.ARM[0])]):
+        # With the injected failure suppressed, both cleanup traces must be refused.
+        unarmed = binaries / "replay-unarmed"
+        run("build-replay-unarmed", "odin", "build", replay_stage.unarmed(evidence / "replay-unarmed-tree"),
+            "-vet", *check_modes.plain(), "-out:" + str(unarmed))
+        for key, step in (("cleanup", 3), ("pending_cleanup", 4)):
+            command = [str(unarmed), str(traces[key])]
+            refused = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                     text=True, timeout=900, cwd=fixture_cwd())
+            (evidence / ("unarmed-" + key + ".log")).write_text(refused.stdout)
+            require(replay_records.failed(refused.returncode, refused.stdout, *command, step, "lateFail", "ACTION_REJECTED"),
+                    "the %s trace passes without its failed release" % key)
 
     mutated = run("mutation", sys.executable, "-B", TESTS / "mutations.py",
                   evidence / "mutations", traces["replace"])
-    require(mutated.splitlines() == ["%s-%s ok" % (case[3], phase)
-                                     for case in mutations.CASES for phase in mutations.PHASES],
-            "missing mutation evidence")
+    lines = mutated.splitlines()
+    if check_modes.controls():
+        expected = [f"{test}-{phase} ok" for _, _, _, test in mutations.CASES for phase in mutations.PHASES]
+    else:
+        notice = (f"test:runstore: {len(mutations.CLEAN_CASES)} fault controls left out; run them with "
+                  "ODIN_CHECK_CONTROLS=1 mise run test:runstore")
+        require(lines.count(notice) == 1, "missing or repeated fault control notice")
+        lines.remove(notice)
+        print(notice, flush=True)
+        expected = [f"{test}-clean ok" for test in mutations.CLEAN_CASES]
+    require(lines == expected, "missing mutation evidence")
     print("Runstore format sizes, directed replays, contention and mutation controls passed")
 
 

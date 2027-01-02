@@ -20,9 +20,11 @@ python -B scripts/migration/formal.py quint run "$tests/model.qnt" --main=model 
 python -B scripts/migration/formal.py quint test "$tests/model.qnt" --main=model --match='Test$' --backend rust --seed=12345 --out-itf "$work/{test}.itf.json"
 
 odin build "$tests/replay" $check_plain -vet -vet-packages:main,pkgcli -out:"$work/replay"
-for mutant in basename precedence pin switch output; do
-  odin build "$tests/replay" $check_plain -vet -vet-packages:pkgcli -define:MANIFEST_MUTANT="$mutant" -out:"$work/replay-$mutant"
-done
+if [ -n "$check_controls" ]; then
+  for mutant in basename precedence pin switch output; do
+    odin build "$tests/replay" $check_plain -vet -vet-packages:pkgcli -define:MANIFEST_MUTANT="$mutant" -out:"$work/replay-$mutant"
+  done
+fi
 python -B "$tests/replay.py" "$work"
 
 for mode in $check_modes; do

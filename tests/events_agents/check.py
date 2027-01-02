@@ -35,6 +35,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 sys.path.append(str(ROOT / "tests"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 import owned  # noqa: E402
 import services_agent  # noqa: E402
 import verdicts  # noqa: E402
@@ -616,7 +617,15 @@ def private_scratch():
     return path
 
 
+LEAN_LIMIT = "decide (level.rank ≤ limit.rank)"
+
+
 def main():
+    faults = fault_controls.wanted("verify:events-agents", [
+        ("Lean rank", PROOF, LEAN_LIMIT),
+        *fault_controls.defines("EVENTS_AGENTS_MUTANT",
+                                dict.fromkeys([*REPLAY_MUTANTS, *UNIT_MUTANTS, "first_receipt"]), PKG),
+    ])
     os.chdir(ROOT)
     scratch = os.environ.get("RAVEN_RUN_DIR")
     if not scratch:
@@ -652,13 +661,14 @@ def main():
         for used in re.findall(r"depends on axioms: \[([^\]]*)\]", out):
             extra = {a.strip() for a in used.split(",")} - {"propext", "Classical.choice", "Quot.sound"}
             require(not extra, "unexpected axioms", sorted(extra))
-        text = PROOF.read_text()
-        comparison = "decide (level.rank ≤ limit.rank)"
-        require(text.count(comparison) == 1, "the proof failure control lost its target")
-        broken = work / "Broken.lean"
-        broken.write_text(text.replace(comparison, "true"))
-        out = run("lean-failure-control", [".raven/raven", "lean", "prove", broken], expect_fail=True)
-        require("error" in out, "the failure control failed for another reason")
+        if faults:
+            text = PROOF.read_text()
+            comparison = LEAN_LIMIT
+            require(text.count(comparison) == 1, "the proof failure control lost its target")
+            broken = work / "Broken.lean"
+            broken.write_text(text.replace(comparison, "true"))
+            out = run("lean-failure-control", [".raven/raven", "lean", "prove", broken], expect_fail=True)
+            require("error" in out, "the failure control failed for another reason")
 
         traces = work / "traces"
         traces.mkdir()
@@ -674,7 +684,7 @@ def main():
         run("replay-build", ["odin", "build", "odin/eventsserve/agents_replay", check_modes.tool(), "-vet", ATTR,
                              f"-out:{replay}"])
         run("replay-named", [replay, *named.values()])
-        for mutant, (rejected, field) in REPLAY_MUTANTS.items():
+        for mutant, (rejected, field) in REPLAY_MUTANTS.items() if faults else ():
             bad = work / ("replay-" + mutant)
             run("replay-build-" + mutant,
                 ["odin", "build", "odin/eventsserve/agents_replay", check_modes.tool(), "-vet", ATTR,
@@ -695,7 +705,7 @@ def main():
                                  "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", *extra, f"-out:{work}/{name}"],
                           tmp=private(cases / name))
                 require(re.search(rf"Finished {count} tests?\b", out), name, "did not run exactly", count)
-        for mutant, test in UNIT_MUTANTS.items():
+        for mutant, test in UNIT_MUTANTS.items() if faults else ():
             out = run("unit-rejects-" + mutant,
                       ["odin", "test", "odin/eventsserve", check_modes.tool(), ATTR, "-define:ODIN_TEST_THREADS=1",
                        f"-define:EVENTS_AGENTS_MUTANT={mutant}", f"-define:ODIN_TEST_NAMES=eventsserve.{test}",
@@ -713,15 +723,16 @@ def main():
                 run_case(case, private(cases / f"{mode}-{case.__name__}"), str(binary))
                 with PRINT:
                     print("ok  ", mode, case.__name__, flush=True)
-        mutant = work / "noko-first-receipt"
-        run("build-noko-first-receipt", ["odin", "build", "odin/cmd/noko", check_modes.tool(), ATTR,
-                                         "-define:EVENTS_AGENTS_MUTANT=first_receipt", f"-out:{mutant}"])
-        try:
-            run_case(p10_not_recorded, private(cases / "mutant"), str(mutant))
-        except ValueError as rejected:
-            require("P10 resend" in str(rejected), "the mutant failed for another reason", rejected)
-        else:
-            require(False, "P10 did not reject first_receipt")
+        if faults:
+            mutant = work / "noko-first-receipt"
+            run("build-noko-first-receipt", ["odin", "build", "odin/cmd/noko", check_modes.tool(), ATTR,
+                                             "-define:EVENTS_AGENTS_MUTANT=first_receipt", f"-out:{mutant}"])
+            try:
+                run_case(p10_not_recorded, private(cases / "mutant"), str(mutant))
+            except ValueError as rejected:
+                require("P10 resend" in str(rejected), "the mutant failed for another reason", rejected)
+            else:
+                require(False, "P10 did not reject first_receipt")
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         for future in [pool.submit(job) for job in (proofs_and_replay, units, processes)]:

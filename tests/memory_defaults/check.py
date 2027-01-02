@@ -17,6 +17,7 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/memoryrecords"
@@ -44,6 +45,8 @@ def require(ok, detail):
 
 
 def main():
+    faults = fault_controls.wanted("verify:legacy-memory", fault_controls.defines(
+        "LEGACY_MEMORY_MUTANT", CONTROLS, "odin/memoryrecordcli"))
     os.chdir(ROOT)
     scratch = os.environ.get("RAVEN_RUN_DIR")
     if not scratch:
@@ -123,17 +126,18 @@ def main():
     clean = work / "replay-clean"
     run("replay-build-clean", ["odin", "build", replay, "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces.values(), *seeded], env=replay_env)
-    for mutant, (witness, field) in CONTROLS.items():
-        binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", replay, check_modes.tool(),
-                                       f"-define:LEGACY_MEMORY_MUTANT={mutant}", f"-out:{binary}"])
-        out = run("control-" + mutant, [binary, traces[witness]], env=replay_env, expect_fail=True)
-        require("field " + field in out, f"control {mutant} did not differ in {field}")
-        minimized = evidence / f"minimized-{mutant}.itf.json"
-        run("shrink-" + mutant, [ROOT / ".raven" / "raven", "quint", "shrink", traces[witness], minimized, "--runner", binary],
-            env={"RAVEN_RUNNER_BIN": str(binary), **replay_env})
-        run("minimized-" + mutant + "-fails", [binary, minimized], env=replay_env, expect_fail=True)
-        run("minimized-" + mutant + "-clean", [clean, minimized], env=replay_env)
+    if faults:
+        for mutant, (witness, field) in CONTROLS.items():
+            binary = work / ("replay-" + mutant)
+            run("replay-build-" + mutant, ["odin", "build", replay, check_modes.tool(),
+                                           f"-define:LEGACY_MEMORY_MUTANT={mutant}", f"-out:{binary}"])
+            out = run("control-" + mutant, [binary, traces[witness]], env=replay_env, expect_fail=True)
+            require("field " + field in out, f"control {mutant} did not differ in {field}")
+            minimized = evidence / f"minimized-{mutant}.itf.json"
+            run("shrink-" + mutant, [ROOT / ".raven" / "raven", "quint", "shrink", traces[witness], minimized, "--runner", binary],
+                env={"RAVEN_RUNNER_BIN": str(binary), **replay_env})
+            run("minimized-" + mutant + "-fails", [binary, minimized], env=replay_env, expect_fail=True)
+            run("minimized-" + mutant + "-clean", [clean, minimized], env=replay_env)
 
     for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary = work / f"noko-{mode}"

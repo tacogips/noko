@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT / "odin" / "runhost"))
 from scratch import active_run  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import fault_controls  # noqa: E402
 
 SEED = 3301
 SEEDED = 100
@@ -71,6 +72,9 @@ def check(cond, what):
 
 
 def main():
+    faults = fault_controls.wanted("verify:monitor-usage", [
+        (name, ROOT / filename, old) for name, filename, old, *_ in MUTANTS
+    ])
     os.chdir(ROOT)
     run_dir = active_run()
     if run_dir is None:
@@ -169,7 +173,7 @@ def main():
         _, text = run("replay", [replayer, "trace", *traces])
         check(f"replayed {len(traces)}" in text, "every trace replayed")
 
-    for name, filename, anchor, replacement, witness, field in MUTANTS:
+    for name, filename, anchor, replacement, witness, field in MUTANTS if faults else ():
         tree = work / f"mutant-{name}"
         # The whole source tree is copied so every import resolves to one copy.
         shutil.copytree(ROOT / "odin", tree / "odin", symlinks=True)
