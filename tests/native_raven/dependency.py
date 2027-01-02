@@ -16,14 +16,14 @@ import check_modes
 from quint_version import pinned_quint_version
 import test_completion
 
-PIN = "9c689bf12b316b184138447ec91661d797d20ef4"
+PIN = "1527f16c09e639a89ab67aa9b432fdaf9ff3d124"
 REFERENCE = "32b596f656173dc72175adc26c713a25de70b11a"
 
 # Content digests of the two PIN blobs and the sorted CLI Odin basenames
 # (one basename per line, including the final newline).
 PATHS_DIGEST = "73bb6e9520c8d4a478f8ddccb51e1ac452309ce4788db1f442a6854da354951c"
-IDENTITY_DIGEST = "5043c44e3be1816e2b5bfeee2e1297cfcc6da231074b3f1581dae8f2e9532912"
-ROSTER_DIGEST = "32a97a24ef1464a775318c8a60088c5fe59291f15f98ebb0a9f9b9d45dd322da"
+IDENTITY_DIGEST = "3406252188b361af36213b2244da6952dcb6b5b10aeb73bcbfeac88af2153f77"
+ROSTER_DIGEST = "955f06203cb4b042b9fe6b1c005b3fa4aee25e8d276105fdac515274ddbb955d"
 FIXTURE_DIGEST = "966ed212688ca36bc6a6b7713ca0418e0b3f7842cb394f3ebd7327d3d6b63c56"
 PATHS_FILE = "build_paths_test.odin"
 IDENTITY_FILE = "reuse_identity.odin"

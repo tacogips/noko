@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_modes
 
-RAVEN_PIN = "9c689bf12b316b184138447ec91661d797d20ef4"
+RAVEN_PIN = "1527f16c09e639a89ab67aa9b432fdaf9ff3d124"
 SCOPES = ("desktop", "productivity", "social", "services", "rehearsal")
 SELECTOR = "NOKO_COMPLETION_APPROVAL_SHA256"
 MODE = "ODIN_CHECK_RELEASE"

@@ -18,7 +18,7 @@ import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-PIN = "9c689bf12b316b184138447ec91661d797d20ef4"
+PIN = "1527f16c09e639a89ab67aa9b432fdaf9ff3d124"
 PREVIOUS_PIN = "9fb5bc05a5e8e5299daec843e15e59b1f72c0258"
 PREVIOUS_BOOTSTRAP = "03ab3822e67d1c741022273e1c42e391ba9f0dd3"
 STALE_PINS = (
@@ -30,9 +30,9 @@ STALE_PINS = (
 )
 OLD = "15dfed5a8bc4a1f932357a1de2b3c5ca445a7133"
 FORMAL_PATTERNS = {
-    "formal/*.odin": 34,
+    "formal/*.odin": 36,
     "formal/veil_fixture*.json": 2,
-    "formal/veil_testdata/*.json": 13,
+    "formal/veil_testdata/*.json": 15,
 }
 COMPILER_PATTERNS = (
     "cli/*.odin",
@@ -209,8 +209,8 @@ run = "echo should-not-run"
             if pattern in FORMAL_PATTERNS:
                 self.assertEqual(len(matches), FORMAL_PATTERNS[pattern], pattern)
                 tracked_formal.update(names)
-        self.assertEqual(len(tracked_sources), 210)
-        self.assertEqual(len(tracked_formal), 49)
+        self.assertEqual(len(tracked_sources), 269)
+        self.assertEqual(len(tracked_formal), 53)
         receipt_formal = {name: sha for name, sha in receipt["sources"].items()
                           if name.startswith("formal/")}
         self.assertEqual(receipt_formal, tracked_formal)
@@ -224,10 +224,10 @@ run = "echo should-not-run"
         identity = self.command("git", "show", f"{PIN}:cli/reuse_identity.odin", cwd=vendor).stdout
         loaded = set(re.findall(r'\{"(cli/[^"]+)", #load\("[^"]+"\)\}', identity))
         directories = set(re.findall(r'#load_directory\("\.\./([^"]+)"\)', identity))
-        self.assertEqual(len(loaded), 95)
+        self.assertEqual(len(loaded), 98)
         self.assertEqual(len(directories), 12)
         loaded.update(f"{parent}/{leaf}" for parent, _, leaf in paths if parent in directories)
-        self.assertEqual(len(loaded), 216)
+        self.assertEqual(len(loaded), 275)
         self.assertEqual(loaded, tracked_sources.keys() | EMBEDDED_ONLY.keys())
         for alias in ALIASES:
             self.assertEqual(os.readlink(self.bin / alias), "raven")

@@ -18,7 +18,7 @@ import check_modes
 
 ROOT = Path(__file__).resolve().parents[1]
 RAVEN = Path("vendor/raven")
-INITIAL_REVISION = "9c689bf12b316b184138447ec91661d797d20ef4"
+INITIAL_REVISION = "1527f16c09e639a89ab67aa9b432fdaf9ff3d124"
 # Direct repository directories embedded by cli/reuse_identity.odin.
 EMBEDDED_DIRECTORIES = (
     "formal", "formal/veil_testdata", "ir", "ir/args", "ir/cmd", "ir/kernel",
