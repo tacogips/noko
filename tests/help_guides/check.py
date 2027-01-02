@@ -65,7 +65,10 @@ WORDS = {word: actions.split() for word, actions in {
     "node": "list search run install",
     "notion": "auth login accounts logout searchPages searchDataSources page pageMarkdown pageProperty block blockChildren findChildPage fileUpload downloadBlockFile downloadBlockImage database dataSource queryDataSource comments comment createPage updatePage archivePage restorePage appendBlocks updateBlock deleteBlock updateMarkdown createFileUpload createAttachmentUpload ensurePagePath uploadLocalFile publishPage",
     "package": "init validate list status pack search registry publish install ci update remove checkout sync run temp-run",
-    "pdf": "info pages text outline validate attachments images extract-attachments extract-images",
+    "pdf": (
+        "info pages text outline validate attachments images extract-attachments extract-images "
+        "merge split extract-pages delete-pages reorder rotate set-metadata clear-metadata optimize encrypt decrypt"
+    ),
     "plugin": "list enable disable log install link unlink uninstall update trust search download action exec config config-dir",
     "provider": "list show add update refresh remove serve",
     "research": "ask show close promote",
@@ -171,6 +174,78 @@ def gc_summary():
     return found.group(1) if found else ""
 
 
+PDF_SUMMARY = "Inspect local PDFs, extract files and write new PDFs."
+PDF_FORMS = {
+    "extract-attachments": "--output-dir DIR FILE",
+    "extract-images": "--output-dir DIR FILE",
+    "split": "FILE (--each-page | --ranges 'LIST[;LIST...]') --output-dir DIR",
+    "extract-pages": "FILE --pages LIST --output FILE",
+    "reorder": "FILE --order LIST --output FILE",
+    "rotate": "FILE --pages LIST --degrees 90|180|270|-90 --output FILE",
+    "set-metadata": "FILE (FIELD [FIELD...] | --clear-metadata) --output FILE",
+    "encrypt": "FILE --user-password-file F [--owner-password-file F] [--algorithm aes-256|aes-128] --output FILE",
+    "decrypt": "FILE [--password-file F] --output FILE",
+}
+PDF_DETAILS = (
+    "extract-attachments and extract-images require an existing absolute directory owned by you with mode 0700",
+    "no symlinks in",
+    "child must be absent",
+    "an empty inventory creates nothing",
+    "split creates dir, which must not exist",
+    "other writers require --output file, which must not exist",
+    "at least one field",
+    "--clear-metadata alone",
+    "--title t", "--author t", "--subject t", "--keywords t", "--creator t", "--producer t",
+    "not a redaction tool",
+    "as untrusted data",
+    "confirmation or reporting can fail after publication",
+    "inspect the destination before retrying",
+    "destination collision",
+)
+PDF_CLI_DETAILS = (
+    "at most 32 items and 512 bytes per reader spec",
+    "writer list permits 65536 bytes per list",
+    "inspection: 1024 pages",
+    "extraction: 3 for a refused directory or destination collision",
+)
+PDF_OLD_CLAIMS = (
+    "read-only", "never runs content", "extract commands only", "exit 0 success, 1 failure, 2 usage",
+)
+
+
+def pdf_problems(text, block, details, extra_details=()):
+    """Match command rows and their own continuations before checking prose."""
+    rows = re.findall(r"^[ \t]*noko pdf ([a-z-]+)[ \t]+([^\n]+(?:\n[ \t]{4,}[^\n]+)*)",
+                      block, re.MULTILINE)
+    verbs = [verb for verb, _ in rows]
+    problems = [f"expected one command row for {verb}" for verb in WORDS["pdf"] if verbs.count(verb) != 1]
+    for verb, operands in rows:
+        if verb in PDF_FORMS and " ".join(operands.split()) != PDF_FORMS[verb]:
+            problems.append(f"wrong operands for {verb}")
+    flat = " ".join(details.lower().split())
+    problems.extend(f"missing {line!r}" for line in (*PDF_DETAILS, *extra_details) if line.lower() not in flat)
+    entire_text = " ".join(text.lower().split())
+    problems.extend(f"obsolete claim {line!r}" for line in PDF_OLD_CLAIMS if line in entire_text)
+    return problems
+
+
+def pdf_guide_problems(guide):
+    commands = guide.partition("## Commands\n")[2].partition("\n## Examples\n")[0]
+    notes = guide.partition("## Notes\n")[2]
+    return pdf_problems(guide, commands, notes)
+
+
+def pdf_cli_problems(help_text):
+    usage, _, details = help_text.partition("\nusage:\n")[2].partition("\ncommands:\n")
+    problems = pdf_problems(help_text, usage, details, PDF_CLI_DETAILS)
+    exits = details.partition("\nexit codes:\n")[2]
+    writer_exits = " ".join(exits.partition("\n  Writers:")[2].split())
+    for meaning in ("3 for a destination collision", "6 password missing or wrong", "7 for a failed write"):
+        if meaning not in writer_exits:
+            problems.append(f"missing writer exit meaning {meaning!r}")
+    return problems
+
+
 def guide_texts():
     return {path.stem: path.read_text() for path in TEXTS.glob("*.md")}
 
@@ -183,6 +258,14 @@ def source():
     check(not missing, "every expected word is in its guide", missing)
     wrong = gc_problems(texts.get("gc", ""), gc_summary())
     check(not wrong, "the gc guide and root line warn about deletion", wrong)
+    table = (ROOT / "odin/guides/guides.odin").read_text()
+    check(f'{{"pdf", "{PDF_SUMMARY}", #load("text/pdf.md", string)}}' in table, "PDF table summary")
+    wrong = pdf_guide_problems(texts.get("pdf", ""))
+    check(not wrong, "PDF guide source describes the available commands", wrong)
+    render = (ROOT / "odin/pdfcli/render.odin").read_text()
+    pdf_help = render.partition("HELP_TEXT :: `")[2].partition("`")[0]
+    wrong = pdf_cli_problems(pdf_help)
+    check(not wrong, "PDF command help source describes the available commands", wrong)
 
 
 def private_dir(parent, name):
@@ -219,6 +302,11 @@ def run(noko, work):
                   and by_help.stdout.endswith(texts[word].encode()), f"help {word}", shown(by_help))
             check((by_skill.returncode, by_skill.stdout, by_skill.stderr) ==
                   (0, by_help.stdout, b""), f"{word} --skill equals help {word}", shown(by_skill))
+            if word == "pdf":
+                check(by_help.stdout.startswith(head + f"{PDF_SUMMARY}\n---\n".encode()),
+                      "help pdf has the PDF summary", shown(by_help))
+                wrong = pdf_guide_problems(by_help.stdout.decode())
+                check(not wrong, "help pdf describes the available commands", wrong)
 
     root = call("help")
     check(b"__desktop-job" not in root.stdout, "desktop child is not a public command")
@@ -232,6 +320,7 @@ def run(noko, work):
         check((other.returncode, other.stdout, other.stderr) == (0, root.stdout, b""), f"{args} equals help", shown(other))
     for word in WORDS:
         check(f"\n- `{word}`: ".encode() in root.stdout, f"root lists {word}")
+    check(f"\n- `pdf`: {PDF_SUMMARY}\n".encode() in root.stdout, "root has the PDF summary")
 
     # What the built command prints, not only what the files hold.
     line = re.search(r"\n- `gc`: ([^\n]*)", root.stdout.decode())
@@ -249,10 +338,20 @@ def run(noko, work):
         for tail in re.findall(r"(?<![\w-])noko((?: [a-z-]+)+? --help(?: --effects)?)(?![\w-])", text):
             forms.add(tuple(tail.split()))
     check(len(forms) >= 20, "at least 20 help forms are named", len(forms))
+    pdf_help = None
     with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as pool:
         ordered = sorted(forms)
         for form, result in zip(ordered, pool.map(lambda f: call(*f), ordered)):
             check(result.returncode == 0 and result.stdout != b"", f"noko {' '.join(form)}", shown(result))
+            if form == ("pdf", "--help"):
+                pdf_help = result
+    check(pdf_help is not None, "guides point to pdf --help")
+    if pdf_help is not None:
+        wrong = pdf_cli_problems(pdf_help.stdout.decode())
+        check(pdf_help.stderr == b"" and not wrong, "pdf --help describes the available commands", wrong)
+        split_help = call("pdf", "split", "--help")
+        check((split_help.returncode, split_help.stdout, split_help.stderr) == (0, pdf_help.stdout, b""),
+              "pdf split --help equals pdf --help", shown(split_help))
 
     long_help, short_help = call("workflow", "--help"), call("workflow", "-h")
     golden = (ROOT / "odin/flowgraph/tests/workflow_help.golden").read_bytes()

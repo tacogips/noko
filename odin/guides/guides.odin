@@ -53,7 +53,7 @@ TABLE := [?]Guide {
 	{"node", "Search, install and run single nodes.", #load("text/node.md", string)},
 	{"notion", "Read and write Notion with an integration token.", #load("text/notion.md", string)},
 	{"package", "Create, install, run and publish workflow packages.", #load("text/package.md", string)},
-	{"pdf", "Read one local PDF file.", #load("text/pdf.md", string)},
+	{"pdf", "Inspect local PDFs, extract files and write new PDFs.", #load("text/pdf.md", string)},
 	{"plugin", "Install, trust, configure and run plugins.", #load("text/plugin.md", string)},
 	{"provider", "Manage local provider entries.", #load("text/provider.md", string)},
 	{"research", "Ask research questions and keep the threads.", #load("text/research.md", string)},
