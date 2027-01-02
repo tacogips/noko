@@ -31,6 +31,41 @@ CONTINUE :: "HTTP/1.1 100 Continue\r\n\r\n"
 @(private = "file")
 EMPTY_CHUNK :: "0\r\n\r\n"
 
+@(private)
+Private_Scratch_Dir :: struct {
+	path: [posix.PATH_MAX]u8,
+	root: string, // borrows path until cleanup
+	created: bool,
+}
+
+@(private)
+private_scratch_open :: proc(t: ^testing.T, dir: ^Private_Scratch_Dir) -> bool {
+	base := posix.getenv("TMPDIR")
+	if base == nil || string(base) == "" {base = "/tmp"}
+	template: [posix.PATH_MAX]u8
+	pattern := fmt.bprintf(template[:len(template) - 1], "%s/noko-auth-status.XXXXXXXX", string(base))
+	if !testing.expect(t, len(pattern) < len(template) - 1, "scratch directory template too long") {return false}
+	if !testing.expect(t, posix.mkdtemp(&template[0]) != nil, "create private scratch directory") {return false}
+	raw_path := cstring(&template[0])
+	defer if !dir.created {testing.expect(t, os.remove_all(string(raw_path)) == nil)}
+
+	// The account store walks from / without following symlinks.
+	if !testing.expect(t, posix.realpath(raw_path, raw_data(dir.path[:])) != nil, "resolve private scratch directory") {return false}
+	root := string(cstring(&dir.path[0]))
+	if !testing.expect(t, len(root) <= 1000, "scratch directory exceeds account store path limit") {return false}
+	dir.root = root
+	dir.created = true
+	return true
+}
+
+@(private)
+private_scratch_close :: proc(t: ^testing.T, dir: ^Private_Scratch_Dir) {
+	if dir.created {
+		testing.expect(t, os.remove_all(dir.root) == nil)
+		dir.created = false
+	}
+}
+
 @(private = "file")
 expected_document :: proc(doc: Browser_Document) -> string {
 	return fmt.tprintf(

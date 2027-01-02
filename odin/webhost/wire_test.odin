@@ -84,6 +84,7 @@ responses_carry_exact_hardening_headers :: proc(t: ^testing.T) {
 	testing.expect(t, strings.has_suffix(set, "Set-Cookie: noko_session=; Max-Age=0\r\n\r\n{}"))
 	testing.expect_value(t, status_text(429), "Too Many Requests")
 	check_auth_and_device_mounts_compose(t)
+	check_auth_scratch(t)
 }
 
 // Only the presence of a mount matters here, so the sentinels are never opened.
@@ -116,6 +117,114 @@ check_auth_and_device_mounts_compose :: proc(t: ^testing.T) {
 			want := host.auth != nil && host.device == nil
 			testing.expectf(t, auth_path_claimed(&host, target) == want, "mounts %d: %s", mounted, target)
 		}
+	}
+}
+
+@(private = "file")
+Auth_Scratch_Audit :: struct {
+	backing: mem.Allocator,
+	limit: int,
+	mode: mem.Allocator_Mode,
+	requested, attempts, allocations, frees: int,
+	live: []byte,
+	bad_operation, wiped: bool,
+}
+
+@(private = "file")
+auth_scratch_allocator :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	audit := (^Auth_Scratch_Audit)(data)
+	backing := audit.backing
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if size > 0 {
+			audit.mode, audit.requested = mode, size
+			audit.attempts += 1
+		}
+		if mode == .Resize || mode == .Resize_Non_Zeroed || audit.attempts > 1 {
+			audit.bad_operation = true
+			return nil, .Mode_Not_Implemented
+		}
+		if size <= 0 {return nil, .None}
+		if size > audit.limit {return nil, .Out_Of_Memory}
+		block, err := backing.procedure(backing.data, mode, size, alignment, old_memory, old_size, loc)
+		if err != nil {return nil, err}
+		audit.live = block
+		audit.allocations += 1
+		return block, .None
+	case .Free:
+		if old_memory == nil {return nil, .None}
+		audit.frees += 1
+		if audit.live == nil || old_memory != raw_data(audit.live) || old_size != len(audit.live) || old_size != audit.requested {
+			audit.bad_operation = true
+			return nil, .Mode_Not_Implemented
+		}
+		audit.wiped = true
+		for byte_value in audit.live {
+			if byte_value != 0 {audit.wiped = false; break}
+		}
+		audit.live = nil
+		out, err := backing.procedure(backing.data, mode, size, alignment, old_memory, old_size, loc)
+		if err != nil {audit.bad_operation = true}
+		return out, err
+	case .Free_All:
+		audit.bad_operation = true
+		return nil, .Mode_Not_Implemented
+	}
+	return backing.procedure(backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+@(private = "file")
+expect_auth_scratch :: proc(t: ^testing.T, route: lw.Auth_Route, service: ^wl.Service, expected_size: int, refuse: bool) {
+	// lifetime: auth_handle uses this allocator and the stack buffers only during the call.
+	audit := Auth_Scratch_Audit{backing = context.allocator, limit = 0 if refuse else expected_size}
+	defer if audit.live != nil {
+		testing.expect(t, mem.free_with_size(raw_data(audit.live), len(audit.live), audit.backing) == nil)
+		audit.live = nil
+	}
+	reply_bytes: [512]u8
+	reply := strings.builder_from_bytes(reply_bytes[:])
+	cookie: [AUTH_COOKIE_BYTES]u8
+	allocator := mem.Allocator{auth_scratch_allocator, &audit}
+	status, set_cookie := auth_handle(service, {}, route, "", nil, &reply, cookie[:], allocator)
+	testing.expectf(t, audit.requested == expected_size, "%v requested %d bytes, expected %d", route, audit.requested, expected_size)
+	testing.expect(t, audit.attempts == 1 && audit.mode == .Alloc && !audit.bad_operation && audit.live == nil)
+	testing.expect_value(t, set_cookie, "")
+	if refuse {
+		testing.expect(t, audit.allocations == 0 && audit.frees == 0)
+		testing.expect_value(t, status, 503)
+		testing.expect_value(t, strings.to_string(reply), `{"error":{"code":"service_unavailable","message":"service_unavailable"}}`)
+	} else {
+		testing.expect(t, audit.allocations == 1 && audit.frees == 1 && audit.wiped)
+		testing.expect_value(t, status, 200)
+		testing.expect_value(t, strings.to_string(reply), `{"method":"passkey","origin":"http://localhost:8787","status":"signed-out","user":null}`)
+	}
+}
+
+@(private = "file")
+check_auth_scratch :: proc(t: ^testing.T) {
+	testing.expect_value(t, int(AUTH_SCRATCH_BYTES), 16_777_216)
+	sizes := [lw.Auth_Route]int{
+		.None = AUTH_SCRATCH_BYTES,
+		.Status = 4096,
+		.Register_Options = AUTH_SCRATCH_BYTES,
+		.Register_Finish = AUTH_SCRATCH_BYTES,
+		.Login_Options = AUTH_SCRATCH_BYTES,
+		.Login_Finish = AUTH_SCRATCH_BYTES,
+		.Logout = AUTH_SCRATCH_BYTES,
+	}
+	// Refusal must return before dispatch, so these calls need no service.
+	for size, route in sizes {
+		expect_auth_scratch(t, route, nil, size, true)
+	}
+
+	dir: Private_Scratch_Dir
+	if !private_scratch_open(t, &dir) {return}
+	defer private_scratch_close(t, &dir)
+	service, open_err := wl.open(dir.root, "http://localhost:8787")
+	if !testing.expect(t, open_err == .None && service != nil) {return}
+	defer wl.close(service)
+	for _ in 0 ..< 2 {
+		expect_auth_scratch(t, .Status, service, sizes[.Status], false)
 	}
 }
 

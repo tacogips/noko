@@ -263,7 +263,8 @@ auth_handle :: proc(
 	status: int,
 	set_cookie: string,
 ) {
-	buffer, buffer_err := make([]u8, AUTH_SCRATCH_BYTES, allocator)
+	// status_route receives only the ordinary allocator.
+	buffer, buffer_err := make([]u8, 4096 if route == .Status else AUTH_SCRATCH_BYTES, allocator)
 	if buffer_err != nil {
 		auth_error_body(reply, wa.auth_error_code(.Unavailable))
 		return wa.auth_error_status(.Unavailable), ""
