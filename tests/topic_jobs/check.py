@@ -773,11 +773,15 @@ def proofs_and_replay(run, work):
                 "claim_current_preserves_covered", "dispatch_preserves_covered",
                 "finish_preserves_covered", "bulk_fence_queued_reduces_total",
                 "fence_unoffered_or_refuse_reduces_total", "checked_remaining_equiv",
-                "covered_implies_completion_room")
+                "covered_implies_completion_room",
+                "decDigits_mono", "header_telescoping", "checked_byte_budget_equiv",
+                "dispatch_leaves_finish_room", "finish_releases_byte_reserve",
+                "close_or_refuse_releases_byte_reserve", "legacy_byte_exception_unreachable")
     run("topic-jobs-package", [sys.executable, "-B", ".agents/skills/odin-package-design/scripts/deps.py",
                               "odin/topicjobs", "--require", "odin/routine", "--forbid", "odin/topicjobs/store",
                               "--forbid", "odin/cmd", "--forbid", "odin/runhost", "--forbid", "vendor"])
-    audited = run("topic-jobs-lean", ["lean", proof])
+    audited = run("topic-jobs-lean", [sys.executable, "-B", "scripts/migration/formal.py",
+                                      "bin/raven", "lean", "prove", proof])
     for name in theorems:
         require(f"'TopicJobs.{name}'" in audited, "missing topic-job Lean audit", name)
     require("sorryAx" not in audited and "warning:" not in audited, "topic-job proof warning")
@@ -786,8 +790,9 @@ def proofs_and_replay(run, work):
     named = [traces / f"{name}_run.itf.json" for name in ("accept", "dismiss", "paused")]
     run("topic-jobs-named", ["quint", "test", source, "--main=topic_jobs", "--match=_run$",
                             "--backend", "rust", "--seed=12345", "--out-itf", traces / "{test}.itf.json"])
-    run("topic-jobs-safe", ["quint", "run", source, "--main=topic_jobs", "--backend", "rust", "--seed=12345",
-                           "--invariant=safe", "--max-samples=2000", "--max-steps=20"])
+    run("topic-jobs-safe", [sys.executable, "-B", "scripts/migration/formal.py",
+                            "quint", "run", source, "--main=topic_jobs", "--backend", "rust", "--seed=12345",
+                            "--invariant=safe", "--max-samples=2000", "--max-steps=20"])
     replay = work / "topic-jobs-replay"
     build = ["odin", "build", "tests/topic_jobs/replay", check_modes.tool(), "-vet",
              "-custom-attribute:raven_checked,raven_wrap"]

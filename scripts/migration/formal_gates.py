@@ -91,6 +91,12 @@ DIRECT_ROUTES = {
     "odin/pdfcli/tests/invalid/marker.itf.json": "test:pdfcli",
     "odin/planhost/tests/read_dispatch.itf.json": "test:planhost",
     "odin/runstore/replay/main.odin": "test:runstore",
+    "tests/deskproof/replay/handoff/testdata/enqueue.itf.json": "verify:completion-desktop",
+    "tests/deskproof/replay/handoff/testdata/full.itf.json": "verify:completion-desktop",
+    "tests/deskproof/replay/handoff/testdata/serial-ceiling.itf.json": "verify:completion-desktop",
+    "tests/desktop_image/replay/main.odin": "verify:completion-desktop",
+    "tests/desktop_image/replay/replay_test.odin": "verify:completion-desktop",
+    "tests/desktop_image/replay/wire.odin": "verify:completion-desktop",
     "tests/launch_profiles/history_replay/main.odin": "verify:cli-matrix",
     "tests/launch_profiles/replay/main.odin": "verify:cli-matrix",
     "tests/regression/gate_arming_overflow.itf.json": "verify:trace-archive",
@@ -99,10 +105,24 @@ DIRECT_ROUTES = {
     "tests/regression/rate_limiter_lean_mutant.itf.json": "verify:trace-archive",
     "tests/regression/rate_limiter_odin_mutant.itf.json": "verify:trace-archive",
     "tests/regression/rate_limiter_quint_mutant.itf.json": "verify:trace-archive",
+    "tests/taskproof/replay/history/scalar_rounds_maximum.itf.json": "verify:task-command-parity",
+    "tests/taskproof/replay/inputs_darwin.odin": "verify:task-command-parity",
+    "tests/taskproof/replay/main.odin": "verify:task-command-parity",
+    "tests/taskproof/replay/preflight_darwin.odin": "verify:task-command-parity",
+    "tests/watchproof/replay/main.odin": "test:runhost",
 }
 
 # Raven lists packages with library tests but cannot run odin test for them.
-LIBRARY_ROUTES = {"odin/cmd/noko": "verify:inboxproof", "odin/httpgrant": "verify:http-models", "tests/usage_route/replay": "test:usage-route"}
+LIBRARY_ROUTES = {
+    "odin/cmd/noko": "verify:inboxproof",
+    "odin/httpgrant": "verify:http-models",
+    "odin/runhost": "test:runhost",
+    "tests/taskproof/replay/authority": "verify:task-command-parity",
+    "tests/taskproof/replay/history": "verify:task-command-parity",
+    "tests/taskproof/replay/interrupt": "verify:task-command-parity",
+    "tests/usage_route/replay": "test:usage-route",
+    "tests/watchproof/witness": "test:runhost",
+}
 LIBRARY_REASON = "imports quint-odin but is no program; raven verify runs no odin test"
 
 # Audited replays that use private files or OS services. Do not declare

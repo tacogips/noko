@@ -67,7 +67,12 @@ INBOX_PACKAGE = "odin/cmd/noko"
 LIBRARY_OWNERS = {
     "odin/cmd/noko": "verify:inboxproof",
     "odin/httpgrant": "verify:http-models",
+    "odin/runhost": "test:runhost",
+    "tests/taskproof/replay/authority": "verify:task-command-parity",
+    "tests/taskproof/replay/history": "verify:task-command-parity",
+    "tests/taskproof/replay/interrupt": "verify:task-command-parity",
     "tests/usage_route/replay": "test:usage-route",
+    "tests/watchproof/witness": "test:runhost",
 }
 AUTOMATIC_LIBRARY_REASON = "imports quint-odin but is no program; raven verify runs no odin test"
 
@@ -1394,6 +1399,10 @@ assert not (blocked / '.raven').is_symlink()
                               and "inputs" not in config["replays"].get(part.path, {})}, RUNTIME_REPLAYS)
             for label in (
                 "model tests/google_service/intent.qnt (simulate 1000x24)",
+                "proof odin/topicjobs/proofs/Jobs.lean",
+                "model odin/topicjobs/capacity.qnt (simulate 1000x60, 7 runs)",
+                "model odin/topicjobs/image_limit.qnt (simulate 1000x60, 3 runs)",
+                "replay tests/topic_jobs/capacity_replay (odin/topicjobs/capacity.qnt)",
                 "replay examples/counter_declarative (1 checked-in trace)",
                 "replay examples/kv_lease (1 checked-in trace)",
                 "replay odin/catalog/replay (odin/catalog/model.qnt)",

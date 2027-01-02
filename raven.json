@@ -1565,10 +1565,26 @@
       ],
       "inputs": []
     },
+    "tests/desktop_image/approval_replay": {
+      "inputs": []
+    },
+    "tests/desktop_image/work_replay": {
+      "inputs": []
+    },
     "tests/terminal_control/replay": {
       "inputs": []
     },
     "tests/terminal_input/replay": {
+      "inputs": []
+    },
+    "tests/topic_jobs/capacity_replay": {
+      "models": [
+        "odin/topicjobs/capacity.qnt"
+      ],
+      "flags": [
+        "-custom-attribute:raven_checked,raven_wrap",
+        "-vet"
+      ],
       "inputs": []
     },
     "tests/topic_jobs/replay": {
@@ -1773,6 +1789,12 @@
     "odin/pdfcli/tests/invalid/marker.itf.json": "test:pdfcli via scripts/check-replay-mutation.py requires exit 1 with step 0 init DECODE for phase.",
     "odin/planhost/tests/read_dispatch.itf.json": "test:planhost via odin/planhost/check.py requires exit 1 with step 2 run ACTION_REJECTED for inspect before dispatch.",
     "odin/runstore/replay/main.odin": "test:runstore stages this program with release-fault instrumentation, requires both refusals on the unarmed build and replays the seeded and directed late-failure cases under mutation controls.",
+    "tests/deskproof/replay/handoff/testdata/enqueue.itf.json": "verify:completion-desktop owns multi-cut handoff witness fixtures checked by tests/deskproof.",
+    "tests/deskproof/replay/handoff/testdata/full.itf.json": "verify:completion-desktop owns multi-cut handoff witness fixtures checked by tests/deskproof.",
+    "tests/deskproof/replay/handoff/testdata/serial-ceiling.itf.json": "verify:completion-desktop owns multi-cut handoff witness fixtures checked by tests/deskproof.",
+    "tests/desktop_image/replay/main.odin": "verify:completion-desktop owns desktop image replay staging and link capture in tests/desktop_image/replay/check.py.",
+    "tests/desktop_image/replay/replay_test.odin": "verify:completion-desktop owns desktop image replay staging and link capture in tests/desktop_image/replay/check.py.",
+    "tests/desktop_image/replay/wire.odin": "verify:completion-desktop owns desktop image replay staging and link capture in tests/desktop_image/replay/check.py.",
     "tests/launch_profiles/history_replay/main.odin": "verify:cli-matrix stages the previous reader and resets HISTORY_FIXTURES per worker for the history replay and its refusal controls.",
     "tests/launch_profiles/replay/main.odin": "verify:cli-matrix stages the previous reader and PROFILE_FIXTURES for the launch authority replay and its refusal controls.",
     "tests/regression/gate_arming_overflow.itf.json": "verify:trace-archive requires gate.arming_overflow native +255 tick.",
@@ -1780,6 +1802,11 @@
     "tests/regression/gate_open_above_threshold.itf.json": "verify:trace-archive requires gate.open_above_threshold missing pressure guard.",
     "tests/regression/rate_limiter_lean_mutant.itf.json": "verify:trace-archive requires rate_limiter.lean strict compiled Lean fit.",
     "tests/regression/rate_limiter_odin_mutant.itf.json": "verify:trace-archive requires rate_limiter.odin strict Odin fit.",
-    "tests/regression/rate_limiter_quint_mutant.itf.json": "verify:trace-archive requires rate_limiter.quint corrupt Quint consumed."
+    "tests/regression/rate_limiter_quint_mutant.itf.json": "verify:trace-archive requires rate_limiter.quint corrupt Quint consumed.",
+    "tests/taskproof/replay/history/scalar_rounds_maximum.itf.json": "verify:task-command-parity owns multi-model taskproof replay and Darwin fixture controls in tests/taskproof/check.py.",
+    "tests/taskproof/replay/inputs_darwin.odin": "verify:task-command-parity owns multi-model taskproof replay and Darwin fixture controls in tests/taskproof/check.py.",
+    "tests/taskproof/replay/main.odin": "verify:task-command-parity owns multi-model taskproof replay and Darwin fixture controls in tests/taskproof/check.py.",
+    "tests/taskproof/replay/preflight_darwin.odin": "verify:task-command-parity owns multi-model taskproof replay and Darwin fixture controls in tests/taskproof/check.py.",
+    "tests/watchproof/replay/main.odin": "test:runhost owns multi-model watchproof replay and mutation controls in tests/watchproof/check.py."
   }
 }
