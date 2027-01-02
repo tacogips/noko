@@ -24,36 +24,32 @@ unified_root :: proc(store: ^Unified_Store) -> string {
 }
 
 @(private = "file")
-unified_open :: proc(t: ^testing.T, store: ^Unified_Store) {
-	parent := posix.realpath(".raven", raw_data(store.root[:]))
-	if parent == nil {testing.fail_now(t, "cannot resolve .raven")}
-	n := len(string(parent))
-	suffix := "/cfg unified-XXXXXX"
-	copy(store.root[n:], suffix)
-	store.n = n + len(suffix)
-	store.root[store.n] = 0
-	if posix.mkdtemp(raw_data(store.root[:])) == nil {testing.fail_now(t, "cannot create fixture")}
-	loc, r := lc.resolve(unified_root(store), "default")
-	testing.expect_value(t, r, lc.Reason.None)
-	_, r = lc.init(&loc)
-	testing.expect_value(t, r, lc.Reason.None)
+unified_init :: proc(t: ^testing.T, store: ^Unified_Store, root: string) -> bool {
+	store.n = len(root)
+	loc, reason := lc.resolve(root, "default")
+	if !testing.expect_value(t, reason, lc.Reason.None) { return false }
+	_, reason = lc.init(&loc)
+	return testing.expect_value(t, reason, lc.Reason.None)
 }
 
 // One fresh launch and one request. The result is temporary memory.
-unified_run :: proc(t: ^testing.T, store: ^Unified_Store, field, document: string, grant := ca.Grant{}, variables := "{}") -> (string, gql.Outcome) {
-	server := new(Config_Unified_Server)
+unified_run :: proc(t: ^testing.T, store: ^Unified_Store, field, document: string, grant := ca.Grant{}, variables := "{}") -> (string, gql.Outcome, bool) {
+	server, alloc_err := new(Config_Unified_Server)
+	if !testing.expect(t, alloc_err == nil && server != nil, "cannot allocate unified configuration server") { return "", .Rejected, false }
 	defer free(server)
 	opts := Config_Unified_Options{root = unified_root(store), allow = field, field = config_unified_field(field), grant = grant}
-	testing.expect(t, config_unified_server_init(server, opts))
-	testing.expect(t, rs.rs_prepare(&server.session, true) && rs.rs_bind(&server.session, true))
-	testing.expect(t, rs.rs_begin(&server.session))
-	testing.expect(t, rs.rs_identify(&server.session, true))
-	escaped, _ := strings.replace_all(document, `"`, `\"`, context.temp_allocator)
-	text := strings.concatenate({`{"query":"`, escaped, `","variables":`, variables, `}`}, context.temp_allocator)
-	response, err := config_unified_execute_proc(rawptr(server), config_unified_principal(server), transmute([]byte)text, config_admin_limits(), context.allocator)
+	if !testing.expect(t, config_unified_server_init(server, opts), "unified configuration server init") { return "", .Rejected, false }
+	if !testing.expect(t, rs.rs_prepare(&server.session, true) && rs.rs_bind(&server.session, true),
+		"unified configuration server prepare and bind") { return "", .Rejected, false }
+	if !testing.expect(t, rs.rs_begin(&server.session), "unified configuration server begin") { return "", .Rejected, false }
+	if !testing.expect(t, rs.rs_identify(&server.session, true), "unified configuration server identify") { return "", .Rejected, false }
+	body, built := config_fixture_body(t, document, variables)
+	if !built { return "", .Rejected, false }
+	response, err := config_unified_execute_proc(rawptr(server), config_unified_principal(server), body, config_admin_limits(), context.allocator)
 	defer gql.destroy_response(&response, context.allocator)
-	if err != .None {return "", .Rejected}
-	return strings.clone(string(response.body), context.temp_allocator), response.outcome
+	if err != .None { return "", .Rejected, true }
+	text, clone_err := strings.clone(string(response.body), context.temp_allocator)
+	return text, response.outcome, testing.expect(t, clone_err == nil, "cannot copy unified configuration reply")
 }
 
 @(test)
@@ -82,115 +78,153 @@ config_unified_parse_accepts_only_the_exact_forms :: proc(t: ^testing.T) {
 @(test)
 config_unified_revision_is_shared_across_operations :: proc(t: ^testing.T) {
 	store: Unified_Store
-	unified_open(t, &store)
-	body, outcome := unified_run(t, &store, "createProfileConfiguration", `mutation { made: createProfileConfiguration(input: {expectedRevision: 1, expectedProfile: "default", name: "other"}) { p: profile revision profiles } }`)
+	identity: Web_Identity
+	root, opened := web_fixture_create(t, store.root[:], "/cfg unified-XXXXXX", &identity)
+	if !opened { return }
+	defer web_fixture_remove(t, cstring(&store.root[0]), identity, true)
+	if !unified_init(t, &store, root) { return }
+	body, outcome, ran := unified_run(t, &store, "createProfileConfiguration", `mutation { made: createProfileConfiguration(input: {expectedRevision: 1, expectedProfile: "default", name: "other"}) { p: profile revision profiles } }`)
+	if !ran { return }
 	testing.expect_value(t, outcome, gql.Outcome.Data)
 	testing.expect_value(t, body, `{"data":{"made":{"p":"default","revision":2,"profiles":["default","other"]}}}`)
 
-	body, outcome = unified_run(t, &store, "updateAppearanceConfiguration", `mutation { updateAppearanceConfiguration(input: {expectedRevision: 1, expectedProfile: "default", colorScheme: "dark"}) { revision } }`)
+	body, outcome, ran = unified_run(t, &store, "updateAppearanceConfiguration", `mutation { updateAppearanceConfiguration(input: {expectedRevision: 1, expectedProfile: "default", colorScheme: "dark"}) { revision } }`)
+	if !ran { return }
 	testing.expect(t, outcome != .Data && strings.contains(body, "CONFIGURATION_CONFLICT"))
-	body, outcome = unified_run(t, &store, "updateAppearanceConfiguration", `mutation { updateAppearanceConfiguration(input: {expectedRevision: 2, expectedProfile: "default", colorScheme: "DARK"}) { revision } }`)
+	body, outcome, ran = unified_run(t, &store, "updateAppearanceConfiguration", `mutation { updateAppearanceConfiguration(input: {expectedRevision: 2, expectedProfile: "default", colorScheme: "DARK"}) { revision } }`)
+	if !ran { return }
 	testing.expect(t, outcome != .Data && strings.contains(body, "INVALID_CONFIGURATION"))
-	body, outcome = unified_run(t, &store, "updateHTTPServerConfiguration", `mutation { updateHTTPServerConfiguration(input: {expectedRevision: 2, configuredPort: 9000}) { revision server { configuredPort } } }`, {kind = .Http})
+	body, outcome, ran = unified_run(t, &store, "updateHTTPServerConfiguration", `mutation { updateHTTPServerConfiguration(input: {expectedRevision: 2, configuredPort: 9000}) { revision server { configuredPort } } }`, {kind = .Http})
+	if !ran { return }
 	testing.expect_value(t, body, `{"data":{"updateHTTPServerConfiguration":{"revision":3,"server":{"configuredPort":9000}}}}`)
-	body, outcome = unified_run(t, &store, "switchProfileConfiguration", `mutation { switchProfileConfiguration(input: {expectedRevision: 3, expectedProfile: "default", name: "other"}) { profile revision server { configuredPort } } }`)
+	body, outcome, ran = unified_run(t, &store, "switchProfileConfiguration", `mutation { switchProfileConfiguration(input: {expectedRevision: 3, expectedProfile: "default", name: "other"}) { profile revision server { configuredPort } } }`)
+	if !ran { return }
 	testing.expect_value(t, body, `{"data":{"switchProfileConfiguration":{"profile":"other","revision":4,"server":{"configuredPort":9000}}}}`)
-	body, outcome = unified_run(t, &store, "configuration", `{ configuration { profile revision profiles } }`)
+	body, outcome, ran = unified_run(t, &store, "configuration", `{ configuration { profile revision profiles } }`)
+	if !ran { return }
 	testing.expect_value(t, body, `{"data":{"configuration":{"profile":"other","revision":4,"profiles":["default","other"]}}}`)
-}
-
-// A private directory beside, never inside, the configuration root.
-@(private = "file")
-unified_directory :: proc(t: ^testing.T, buf: ^[posix.PATH_MAX + 1]u8) -> string {
-	parent := posix.realpath(".raven", raw_data(buf[:]))
-	if parent == nil {testing.fail_now(t, "cannot resolve .raven")}
-	n := len(string(parent))
-	n += copy(buf[n:], "/cfg granted-XXXXXX")
-	buf[n] = 0
-	if posix.mkdtemp(raw_data(buf[:])) == nil {testing.fail_now(t, "cannot create directory")}
-	return string(buf[:n])
 }
 
 @(test)
 config_unified_administration_uses_the_same_counter :: proc(t: ^testing.T) {
-	home := test_model_home_open(t)
-	defer test_model_home_close(t, home)
+	home: Test_Model_Home
+	if !test_model_home_save(t, &home) { return }
+	defer if len(home.previous) > 0 { delete(home.previous, home.allocator) }
+	home_path, home_created := web_fixture_create(t, home.buf[:], "/model-home-XXXXXX", &home.identity)
+	if !home_created { return }
+	defer web_fixture_remove(t, cstring(&home.buf[0]), home.identity, true)
+	defer test_model_home_restore(t, &home)
+	if !test_model_home_install(t, home_path) { return }
 	store: Unified_Store
-	unified_open(t, &store)
+	identity: Web_Identity
+	root, opened := web_fixture_create(t, store.root[:], "/cfg unified-XXXXXX", &identity)
+	if !opened { return }
+	defer web_fixture_remove(t, cstring(&store.root[0]), identity, true)
+	if !unified_init(t, &store, root) { return }
 	added_buf, storage_buf: [posix.PATH_MAX + 1]u8
-	added := unified_directory(t, &added_buf)
-	storage := unified_directory(t, &storage_buf)
+	added_identity, storage_identity: Web_Identity
+	added, added_created := web_fixture_create(t, added_buf[:], "/cfg granted-XXXXXX", &added_identity)
+	if !added_created { return }
+	defer web_fixture_remove(t, cstring(&added_buf[0]), added_identity, false)
+	storage, storage_created := web_fixture_create(t, storage_buf[:], "/cfg granted-XXXXXX", &storage_identity)
+	if !storage_created { return }
+	defer web_fixture_remove(t, cstring(&storage_buf[0]), storage_identity, true)
+	path_buf: [posix.PATH_MAX + 1]u8
 	for leaf in ([]string{"/workflows", "/packages"}) {
-		path := strings.clone_to_cstring(strings.concatenate({storage, leaf}, context.temp_allocator), context.temp_allocator)
-		testing.expect(t, posix.mkdir(path, transmute(posix.mode_t)u16(0o700)) == .OK)
+		path, joined := config_fixture_path(t, path_buf[:], storage, leaf)
+		if !joined { return }
+		if !testing.expect(t, posix.mkdir(path, transmute(posix.mode_t)u16(0o700)) == .OK,
+			"cannot create granted storage directory") { return }
 	}
 
-	body, _ := unified_run(t, &store, "updateAssistantConfiguration",
+	body, _, ran := unified_run(t, &store, "updateAssistantConfiguration",
 		`mutation { updateAssistantConfiguration(input: {expectedRevision: 1, expectedProfile: "default", vendor: "openai", model: "fake-codex-default"}) { revision assistant { vendor model } } }`,
 		{kind = .Assistant})
+	if !ran { return }
 	testing.expect(t, strings.contains(body, "INVALID_CONFIGURATION"))
-	body, _ = unified_run(t, &store, "configuration", `{ configuration { revision } }`)
+	body, _, ran = unified_run(t, &store, "configuration", `{ configuration { revision } }`)
+	if !ran { return }
 	testing.expect_value(t, body, `{"data":{"configuration":{"revision":1}}}`)
-	test_model_seed(t, home.path, .Codex, "fake-codex-default")
-	body, _ = unified_run(t, &store, "updateAssistantConfiguration",
+	if !test_model_seed(t, home_path, .Codex, "fake-codex-default") { return }
+	body, _, ran = unified_run(t, &store, "updateAssistantConfiguration",
 		`mutation { updateAssistantConfiguration(input: {expectedRevision: 1, expectedProfile: "default", vendor: "openai", model: "fake-codex-default"}) { revision assistant { vendor model } } }`,
 		{kind = .Assistant})
+	if !ran { return }
 	testing.expect_value(t, body, `{"data":{"updateAssistantConfiguration":{"revision":2,"assistant":{"vendor":"openai","model":"fake-codex-default"}}}}`)
 
-	document := strings.concatenate({`mutation { addWorkflowDirectoryConfiguration(input: {expectedRevision: 2, expectedProfile: "default", path: "`, added, `"}) { revision } }`}, context.temp_allocator)
-	body, _ = unified_run(t, &store, "addWorkflowDirectoryConfiguration", document, {kind = .Add_Directory, directory = added})
+	document, built := config_fixture_text(t, {`mutation { addWorkflowDirectoryConfiguration(input: {expectedRevision: 2, expectedProfile: "default", path: "`, added, `"}) { revision } }`})
+	if !built { return }
+	body, _, ran = unified_run(t, &store, "addWorkflowDirectoryConfiguration", document, {kind = .Add_Directory, directory = added})
+	if !ran { return }
 	testing.expect_value(t, body, `{"data":{"addWorkflowDirectoryConfiguration":{"revision":3}}}`)
 
-	document = strings.concatenate({`mutation { updateWorkflowStorageConfiguration(input: {expectedRevision: 3, expectedProfile: "default", directory: "`, storage, `"}) { revision workflowStorage { isDefault } } }`}, context.temp_allocator)
-	body, _ = unified_run(t, &store, "updateWorkflowStorageConfiguration", document, {kind = .Storage, storage = storage})
+	document, built = config_fixture_text(t, {`mutation { updateWorkflowStorageConfiguration(input: {expectedRevision: 3, expectedProfile: "default", directory: "`, storage, `"}) { revision workflowStorage { isDefault } } }`})
+	if !built { return }
+	body, _, ran = unified_run(t, &store, "updateWorkflowStorageConfiguration", document, {kind = .Storage, storage = storage})
+	if !ran { return }
 	testing.expect_value(t, body, `{"data":{"updateWorkflowStorageConfiguration":{"revision":4,"workflowStorage":{"isDefault":false}}}}`)
 
 	bound := ca.Grant{kind = .Instance, identity = "i1", workflow = "w", source_identity = "s"}
-	body, _ = unified_run(t, &store, "updateWorkflowInstanceConfiguration",
+	body, _, ran = unified_run(t, &store, "updateWorkflowInstanceConfiguration",
 		`mutation($i: WorkflowInstanceConfigurationInput!) { updateWorkflowInstanceConfiguration(input: $i) { revision } }`,
 		bound, `{"i":{"expectedRevision":4,"expectedProfile":"default","identity":"i1","workflowVariables":{"n":3}}}`)
+	if !ran { return }
 	testing.expect_value(t, body, `{"data":{"updateWorkflowInstanceConfiguration":{"revision":5}}}`)
 
 	bound.kind = .Event
-	body, _ = unified_run(t, &store, "registerEventSourceConfiguration",
+	body, _, ran = unified_run(t, &store, "registerEventSourceConfiguration",
 		`mutation($i: EventSourceConfigurationInput!) { registerEventSourceConfiguration(input: $i) { revision } }`,
 		bound, `{"i":{"expectedRevision":5,"expectedProfile":"default","identity":"i1","source":{"id":"src","kind":"cron","schedule":"0 * * * *","enabled":true},"binding":{"id":"b","sourceId":"src","workflowName":"w","enabled":true,"inputMapping":{"mode":"event-input","mirrorToHumanInput":true}}}}`)
+	if !ran { return }
 	testing.expect_value(t, body, `{"data":{"registerEventSourceConfiguration":{"revision":6}}}`)
 
 	outcome: gql.Outcome
-	body, outcome = unified_run(t, &store, "createProfileConfiguration", `mutation { createProfileConfiguration(input: {expectedRevision: 6, expectedProfile: "default", name: "other"}) { revision } }`)
+	body, outcome, ran = unified_run(t, &store, "createProfileConfiguration", `mutation { createProfileConfiguration(input: {expectedRevision: 6, expectedProfile: "default", name: "other"}) { revision } }`)
+	if !ran { return }
 	testing.expect_value(t, body, `{"data":{"createProfileConfiguration":{"revision":7}}}`)
 	testing.expect_value(t, outcome, gql.Outcome.Data)
-	body, _ = unified_run(t, &store, "removeProfileConfiguration", `mutation { removeProfileConfiguration(input: {expectedRevision: 7, expectedProfile: "default", name: "other"}) { revision profiles } }`)
+	body, _, ran = unified_run(t, &store, "removeProfileConfiguration", `mutation { removeProfileConfiguration(input: {expectedRevision: 7, expectedProfile: "default", name: "other"}) { revision profiles } }`)
+	if !ran { return }
 	testing.expect_value(t, body, `{"data":{"removeProfileConfiguration":{"revision":8,"profiles":["default"]}}}`)
 }
 
 // The stored shared image, copied into temporary memory.
 @(private = "file")
-unified_image :: proc(t: ^testing.T, store: ^Unified_Store) -> string {
-	path := strings.clone_to_cstring(strings.concatenate({unified_root(store), "/.profiles"}, context.temp_allocator), context.temp_allocator)
-	fd := posix.open(path, {})
-	if fd < 0 {testing.fail_now(t, "cannot open the shared image")}
-	defer posix.close(fd)
+unified_image :: proc(t: ^testing.T, store: ^Unified_Store) -> (string, bool) {
+	path_buf: [posix.PATH_MAX + 1]u8
+	path, joined := config_fixture_path(t, path_buf[:], unified_root(store), "/.profiles")
+	if !joined { return "", false }
 	buf: [16384]u8
-	n := posix.read(fd, raw_data(buf[:]), uint(len(buf)))
-	testing.expect(t, n > 0 && int(n) < len(buf))
-	return strings.clone(string(buf[:max(n, 0)]), context.temp_allocator)
+	n, read := config_fixture_read(t, path, buf[:])
+	if !read || !testing.expect(t, n > 0 && n < len(buf), "invalid shared image length") { return "", false }
+	image, err := strings.clone(string(buf[:n]), context.temp_allocator)
+	return image, testing.expect(t, err == nil, "cannot copy shared image")
 }
 
 @(test)
 config_unified_refusals_keep_the_adopted_image_and_wire_codes :: proc(t: ^testing.T) {
 	store: Unified_Store
-	unified_open(t, &store)
+	identity: Web_Identity
+	root, opened := web_fixture_create(t, store.root[:], "/cfg unified-XXXXXX", &identity)
+	if !opened { return }
+	defer web_fixture_remove(t, cstring(&store.root[0]), identity, true)
+	if !unified_init(t, &store, root) { return }
 	create := "createProfileConfiguration"
-	_, outcome := unified_run(t, &store, create, `mutation { createProfileConfiguration(input: {expectedRevision: 1, expectedProfile: "default", name: "other"}) { revision } }`)
+	_, outcome, ran := unified_run(t, &store, create, `mutation { createProfileConfiguration(input: {expectedRevision: 1, expectedProfile: "default", name: "other"}) { revision } }`)
+	if !ran { return }
 	testing.expect_value(t, outcome, gql.Outcome.Data)
-	image := unified_image(t, &store)
+	image, read := unified_image(t, &store)
+	if !read { return }
 
 	// A stale request keeps the alias in the error path.
-	body, _ := unified_run(t, &store, create, `mutation { made: createProfileConfiguration(input: {expectedRevision: 1, expectedProfile: "default", name: "third"}) { revision } }`)
+	body: string
+	body, _, ran = unified_run(t, &store, create, `mutation { made: createProfileConfiguration(input: {expectedRevision: 1, expectedProfile: "default", name: "third"}) { revision } }`)
+	if !ran { return }
 	testing.expect_value(t, body, `{"data":null,"errors":[{"message":"configuration revision or profile changed","path":["made"],"extensions":{"code":"CONFIGURATION_CONFLICT"}}]}`)
-	testing.expect_value(t, unified_image(t, &store), image)
+	current: string
+	current, read = unified_image(t, &store)
+	if !read { return }
+	testing.expect_value(t, current, image)
 
 	Refusal :: struct {
 		field, input, code: string,
@@ -204,54 +238,77 @@ config_unified_refusals_keep_the_adopted_image_and_wire_codes :: proc(t: ^testin
 		{"removeProfileConfiguration", `expectedRevision: 2, expectedProfile: "default", name: "default"`, "INVALID_CONFIGURATION"},
 	}
 	for refusal, i in refusals {
-		document := strings.concatenate({"mutation { ", refusal.field, "(input: {", refusal.input, "}) { revision } }"}, context.temp_allocator)
-		body, outcome = unified_run(t, &store, refusal.field, document)
+		document, built := config_fixture_text(t, {"mutation { ", refusal.field, "(input: {", refusal.input, "}) { revision } }"})
+		if !built { return }
+		body, outcome, ran = unified_run(t, &store, refusal.field, document)
+		if !ran { return }
 		testing.expectf(t, outcome != .Data && strings.contains(body, refusal.code), "case %d: %s", i, body)
-		testing.expectf(t, unified_image(t, &store) == image, "case %d changed the image", i)
+		current, read := unified_image(t, &store)
+		if !read { return }
+		testing.expectf(t, current == image, "case %d changed the image", i)
 	}
 
 	// The grant names one directory and the request names another.
-	body, outcome = unified_run(t, &store, "addWorkflowDirectoryConfiguration",
+	body, outcome, ran = unified_run(t, &store, "addWorkflowDirectoryConfiguration",
 		`mutation { addWorkflowDirectoryConfiguration(input: {expectedRevision: 2, expectedProfile: "default", path: "/nonexistent/other"}) { revision } }`,
 		{kind = .Add_Directory, directory = "/nonexistent/granted"})
+	if !ran { return }
 	testing.expect(t, outcome != .Data && strings.contains(body, "FORBIDDEN"))
 
 	one := `createProfileConfiguration(input: {expectedRevision: 2, expectedProfile: "default", name: "third"})`
-	for document, i in ([]string{
-		strings.concatenate({"mutation { a: ", one, " { revision } b: ", one, " { revision } }"}, context.temp_allocator),
-		strings.concatenate({"mutation A { ", one, " { revision } } mutation B { ", one, " { revision } }"}, context.temp_allocator),
-		strings.concatenate({"mutation { ", one, " @skip(if: true) { revision } }"}, context.temp_allocator),
-		strings.concatenate({"mutation { ", one, " { revision absent } }"}, context.temp_allocator),
-		`{ configuration { revision } }`,
+	for parts, i in ([][]string{
+		{"mutation { a: ", one, " { revision } b: ", one, " { revision } }"},
+		{"mutation A { ", one, " { revision } } mutation B { ", one, " { revision } }"},
+		{"mutation { ", one, " @skip(if: true) { revision } }"},
+		{"mutation { ", one, " { revision absent } }"},
+		{`{ configuration { revision } }`},
 	}) {
-		_, outcome = unified_run(t, &store, create, document)
+		document, built := config_fixture_text(t, parts)
+		if !built { return }
+		_, outcome, ran = unified_run(t, &store, create, document)
+		if !ran { return }
 		testing.expectf(t, outcome != .Data, "document %d", i)
-		testing.expectf(t, unified_image(t, &store) == image, "document %d changed the image", i)
+		current, read := unified_image(t, &store)
+		if !read { return }
+		testing.expectf(t, current == image, "document %d changed the image", i)
 	}
 
 	// At the Int maximum a stale request reports exhaustion before the fence.
-	txn: lc.Owner_Txn
-	testing.expect_value(t, lc.owner_begin(unified_root(&store), &txn), lc.Owner_Outcome.Admit)
-	txn.state.revision = lc.SHARED_MAX_REVISION
-	testing.expect_value(t, lc.owner_commit(&txn), lc.Owner_Outcome.Admit)
-	lc.owner_end(&txn)
-	image = unified_image(t, &store)
-	body, outcome = unified_run(t, &store, "switchProfileConfiguration", `mutation { switchProfileConfiguration(input: {expectedRevision: 1, expectedProfile: "wrong", name: "other"}) { revision } }`)
+	{
+		txn: lc.Owner_Txn
+		if !testing.expect_value(t, lc.owner_begin(unified_root(&store), &txn), lc.Owner_Outcome.Admit) { return }
+		defer lc.owner_end(&txn)
+		txn.state.revision = lc.SHARED_MAX_REVISION
+		if !testing.expect_value(t, lc.owner_commit(&txn), lc.Owner_Outcome.Admit) { return }
+	}
+	image, read = unified_image(t, &store)
+	if !read { return }
+	body, outcome, ran = unified_run(t, &store, "switchProfileConfiguration", `mutation { switchProfileConfiguration(input: {expectedRevision: 1, expectedProfile: "wrong", name: "other"}) { revision } }`)
+	if !ran { return }
 	testing.expect(t, outcome != .Data && strings.contains(body, "INVALID_CONFIGURATION"))
-	testing.expect_value(t, unified_image(t, &store), image)
+	current, read = unified_image(t, &store)
+	if !read { return }
+	testing.expect_value(t, current, image)
 }
 
 @(test)
 config_unified_refused_documents_publish_nothing :: proc(t: ^testing.T) {
 	store: Unified_Store
-	unified_open(t, &store)
+	identity: Web_Identity
+	root, opened := web_fixture_create(t, store.root[:], "/cfg unified-XXXXXX", &identity)
+	if !opened { return }
+	defer web_fixture_remove(t, cstring(&store.root[0]), identity, true)
+	if !unified_init(t, &store, root) { return }
 	one := `createProfileConfiguration(input: {expectedRevision: 1, expectedProfile: "default", name: "other"})`
-	for document in ([]string{
-		strings.concatenate({"mutation { a: ", one, " { revision } b: ", one, " { revision } }"}, context.temp_allocator),
-		strings.concatenate({"mutation { ", one, " @skip(if: true) { revision } }"}, context.temp_allocator),
-		`mutation { switchProfileConfiguration(input: {expectedRevision: 1, expectedProfile: "default", name: "default"}) { revision } }`,
+	for parts in ([][]string{
+		{"mutation { a: ", one, " { revision } b: ", one, " { revision } }"},
+		{"mutation { ", one, " @skip(if: true) { revision } }"},
+		{`mutation { switchProfileConfiguration(input: {expectedRevision: 1, expectedProfile: "default", name: "default"}) { revision } }`},
 	}) {
-		_, outcome := unified_run(t, &store, "createProfileConfiguration", document)
+		document, built := config_fixture_text(t, parts)
+		if !built { return }
+		_, outcome, ran := unified_run(t, &store, "createProfileConfiguration", document)
+		if !ran { return }
 		testing.expect(t, outcome != .Data)
 		testing.expect(t, !lc.root_adopted(unified_root(&store)))
 	}
