@@ -8,9 +8,13 @@ from pathlib import Path
 import re
 import stat
 
-from held import Mark, READ_FLAGS, directory, identity, read
+from held import DIR_FLAGS, Mark, READ_FLAGS, directory, identity, read
 from inventory import Input, Rejected, _require, canonical_operand
 import proof_dispatch as dispatch
+
+
+# Darwin's MAXSYMLINKS in <sys/param.h>, counted across the entire lookup.
+MAX_LOOKUP_HOPS = 32
 
 
 @dataclass(frozen=True)
@@ -102,6 +106,7 @@ def _lookup(operand):
             remember(child, named)
             if stat.S_ISLNK(named[2]):
                 _require(child not in active, f"lookup link cycle: {child}")
+                _require(len(hops) < MAX_LOOKUP_HOPS, f"lookup link limit exceeded: {child}")
                 raw = os.readlink(os.fsencode(name), dir_fd=fd)
                 _require(raw and _named_id(child, fd) == named, f"lookup link changed: {child}")
                 hops.append(Hop(child, named, raw))
@@ -208,32 +213,58 @@ def observed_tools(paths, entries):
 
 
 def mode_inventory(slot, issues, *, products):
-    path = slot.binary.parent
-    directories = {"home", "tmp", "logs", "slots"}
-    result = {"path": str(path), "entries": []}
-    try:
-        dispatch._directory(path)
-        with directory(path) as fd:
-            before = identity(os.fstat(fd))
-            names = sorted(os.listdir(fd))
-            for name in names:
-                child = path / name
+    mode = slot.binary.parent
+    private_roots = {mode / "home", mode / "tmp"}
+    directories = private_roots | {mode / "logs", mode / "slots"}
+    prepared = directories | {mode / "home" / name for name in ("config", "data", "cache", "state")}
+    entries = []
+    result = {"path": str(mode), "entries": entries}
+
+    def walk(path, fd, before, ancestors):
+        names = sorted(os.listdir(fd))
+        for name in names:
+            child = path / name
+            try:
+                mark = _named_id(child, fd)
+            except OSError as error:
+                issues.append(f"invalid capture mode entry {child}: {error}")
+                entries.append({"path": str(child), "identity": None, "expected": False})
+                continue
+
+            is_directory = stat.S_ISDIR(mark[2])
+            expected = (is_directory and child in prepared
+                        or products and stat.S_ISREG(mark[2]) and child in (slot.binary, slot.graph))
+            entries.append({"path": str(child), "identity": mark, "expected": expected})
+            if not expected:
+                issues.append(f"unreviewed capture mode entry: {child}")
+            if is_directory and (path != mode or child in private_roots):
+                # Descend from the held parent so replacement cannot redirect the walk.
                 try:
-                    mark = _named_id(child, fd)
-                except OSError as error:
-                    issues.append(f"invalid capture mode entry {child}: {error}")
-                    result["entries"].append({"path": str(child), "identity": None, "expected": False})
-                    continue
-                expected = (stat.S_ISDIR(mark[2]) and name in directories
-                            or products and stat.S_ISREG(mark[2]) and child in (slot.binary, slot.graph))
-                result["entries"].append({"path": str(child), "identity": mark, "expected": expected})
-                if not expected:
-                    issues.append(f"unreviewed capture mode entry: {child}")
-            for name in sorted(directories.difference(names)):
-                issues.append(f"missing capture mode directory: {path / name}")
-            _require(identity(os.fstat(fd)) == before and sorted(os.listdir(fd)) == names,
-                     f"capture mode directory changed during inventory: {path}")
-            result["identity"] = before
+                    _require(mark[0] == before[0] and mark[:2] not in ancestors,
+                             f"unsafe capture mode directory: {child}")
+                    nested = os.open(name, DIR_FLAGS, dir_fd=fd)
+                    try:
+                        _require(identity(os.fstat(nested)) == mark,
+                                 f"capture mode directory changed at open: {child}")
+                        walk(child, nested, mark, ancestors | {mark[:2]})
+                        _require(_named_id(child, fd) == mark,
+                                 f"capture mode directory replaced during inventory: {child}")
+                    finally:
+                        os.close(nested)
+                except (OSError, ValueError, RuntimeError) as error:
+                    issues.append(f"invalid capture mode directory {child}: {error}")
+        if path == mode:
+            for missing in sorted(directories.difference(path / name for name in names)):
+                issues.append(f"missing capture mode directory: {missing}")
+        _require(identity(os.fstat(fd)) == before and sorted(os.listdir(fd)) == names,
+                 f"capture mode directory changed during inventory: {path}")
+
+    try:
+        dispatch._directory(mode)
+        with directory(mode) as fd:
+            before = identity(os.fstat(fd))
+            walk(mode, fd, before, {before[:2]})
+        result["identity"] = before
     except (OSError, ValueError, RuntimeError) as error:
         issues.append(str(error))
     return result
@@ -306,3 +337,130 @@ def marked_bytes(mark, cap, *, private=False):
     current, data = read(mark.path, cap=cap, private=private)
     _require(current == mark, f"capture file changed before decoding: {mark.path}")
     return data
+
+
+# Historical none/replay witness L from desktop-image-link-reader.md.
+# This scope leaves check.LOG_LIMIT in its owner. The offline tests bind the
+# same 16 MiB limit here without importing check back into this module.
+_D_LIMIT = 16 * 1024 * 1024
+_D_LENGTH = 55997
+_D_WITNESS = (
+    b"/Users/taco/noko-recovery-20261227-0838.1rUWluyB/finish-20261231/irimi183"
+    b"/.raven/imex189.AOQNG70T/witness"
+)
+_D_DEVELOPER = b"/Applications/Xcode.app/Contents/Developer"
+_D_SDK = _D_DEVELOPER + b"/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.3.sdk"
+_D_ARCHIVE = (_D_DEVELOPER + b"/Toolchains/XcodeDefault.xctoolchain/usr"
+              b"/lib/clang/21/lib/darwin/libclang_rt.osx.a")
+_D_OBJECT_PREFIX = _D_WITNESS + b"/tmp/odin-6l4d2Q/link-closure-"
+_D_OBJECT_SUFFIXES = tuple(b"""
+strconv-generic_float-12639a560.o strconv_decimal-12639c7e0.o
+runtime-udivmod128-126399420.o runtime-dynamic_map_internal-126394ad0.o
+libc-1263a5ed0.o math_bits-12639cc30.o compress_deflate-deflate$3-1263b5d40.o
+compress_lzma-common$1-1263b6e80.o compress_xz-1263ab510.o slice-1263a4d90.o
+runtime-os_specific-126396900.o strconv-deprecated-12639a110.o
+compress_filters-common-1263ac650.o runtime-print-1263971a0.o
+compress_deflate-deflate$6-1263b6a30.o mem-12639dd70.o
+compress_deflate-common-1263a0440.o compress_deflate-deflate$2-1263b58f0.o
+compress_filters-swap-1263acaa0.o unicode-doc-12639d4d0.o runtime-core-126392400.o
+compress_lzma-common-1263aac70.o runtime-error_checks-126395370.o
+compress_lzma-common$2-1263b72d0.o hash-crc32-1263a2b10.o
+archive_tar-common-1263a8e40.o desktopimage-12639ae00.o unicode-inrange-12639d920.o
+os-12639ea60.o compress_deflate-deflate$4-1263b6190.o encoding_endian-1263acef0.o
+utf8-12639e610.o compress_bzip2-compress-1263a9f80.o unix-1263a7460.o
+compress_bzip2-common-1263a9b30.o math-1263a78b0.o strconv-zmij-12639a9b0.o
+archive-1263a85a0.o compress_lz4-1263aa3d0.o runtime-core_builtin-126392850.o
+xxhash-1263b2dd0.o sha2-1263a19d0.o runtime-default_temp_allocator_arena-126393990.o
+posix-1263a33b0.o bytes-12639f750.o compress_filters-bcj2-1263ac200.o
+compress_deflate-deflate$5-1263b65e0.o runtime-procs-1263975f0.o main-126399870.o
+hash-adler32_arm64-1263a26c0.o runtime-internal-126396060.o
+runtime-os_specific_darwin-126396d50.o runtime-internal_i128-1263964b0.o
+compress_deflate-deflate$1-1263b54a0.o strconv-zmij$2-1263b5050.o bufio-1263ad340.o
+runtime-default_allocators_nil-126393540.o quint_odin-12639b250.o
+compress_deflate-deflate-1263a0890.o
+runtime-random_generator_chacha8_simd128-126398b80.o fmt-fmt_os-12639c390.o
+runtime-internal$1-1263b7720.o compress-12639fba0.o hash-crc32_arm64-1263a2f60.o
+runtime-random_generator_chacha8-1263982e0.o io-1263a1130.o
+runtime-thread_management-126398fd0.o strings-12639eeb0.o strconv-zmij$1-1263b4c00.o
+fmt-doc-12639bf40.o runtime-heap_allocator-1263957c0.o reflect-1263a8150.o
+builtin-12638f910.o runtime-default_temporary_allocator-126393de0.o
+runtime-entry_unix-126394f20.o compress_lzma-lzip-1263ab0c0.o sysinfo-1263b1840.o
+time-1263a6bc0.o utf16-12639f300.o crypto-1263a5a80.o simd_arm-1263b13f0.o
+runtime-heap_allocator_unix-126395c10.o
+""".split())
+_D_SYSTEM_STEMS = tuple(b"""
+libcache libcopyfile libkeymgr libmacho libquarantine libcommonCrypto libdyld
+libcompiler_rt libremovefile libdispatch libsystem_blocks libsystem_collections
+libsystem_asl libsystem_configuration libsystem_darwindirectory
+libsystem_coreservices libsystem_darwin libsystem_dnssd libsystem_eligibility
+libsystem_featureflags libsystem_networkextension libsystem_malloc libsystem_notify
+libsystem_containermanager libcorecrypto libsystem_info libsystem_m
+libsystem_pthread libsystem_secinit libsystem_sanitizers libsystem_platform
+libsystem_symptoms libsystem_sandbox libsystem_trial libunwind libsystem_trace
+libsystem_c libsystem_kernel libxpc
+""".split())
+
+
+def _dependency_records() -> tuple[tuple[int, bytes], ...]:
+    lib = _D_SDK + b"/usr/lib/"
+    frameworks = _D_SDK + b"/System/Library/Frameworks/"
+    core_foundation = frameworks + b"CoreFoundation.framework/Versions/A/CoreFoundation.tbd"
+    foundation = frameworks + b"Foundation.framework/Foundation.tbd"
+    stubs = (core_foundation, core_foundation, foundation, lib + b"libSystem.tbd",
+             lib + b"libm.tbd", lib + b"libobjc.A.tbd", lib + b"libobjc.A.tbd")
+    system_stubs = tuple(lib + b"system/" + stem + b".tbd"
+                         for stem in sorted(_D_SYSTEM_STEMS) for _ in range(2))
+    objects = sorted(_D_OBJECT_PREFIX + suffix for suffix in _D_OBJECT_SUFFIXES)
+    homebrew = b"/opt/homebrew/lib/"
+    pair = (b".dylib", b".tbd")
+    misses = (
+        _D_SDK + _D_ARCHIVE, _D_SDK + _D_ARCHIVE.removesuffix(b".a") + b".tbd",
+        core_foundation.removesuffix(b".tbd"), foundation.removesuffix(b".tbd"),
+        *(lib + stem + ext for stem in _D_SYSTEM_STEMS for ext in pair),
+        *(lib + stem + b".dylib" for stem in (b"libSystem", b"libm", b"libobjc.A")),
+        *(lib + b"swift/" + stem + ext for stem in _D_SYSTEM_STEMS for ext in pair),
+        *(lib + b"system/" + stem + b".dylib" for stem in _D_SYSTEM_STEMS),
+        *(homebrew + stem + ext for stem in (*_D_SYSTEM_STEMS, b"libobjc.A") for ext in pair),
+        *(homebrew + stem + ext for stem in (b"libSystem", b"libm")
+          for ext in (b".a", b".dylib", b".so", b".tbd")),
+    )
+    return (
+        (0x00, b"@(#)PROGRAM:ld PROJECT:ld-27200\n"),
+        *((0x10, path) for path in (*stubs, *system_stubs, _D_ARCHIVE, *objects)),
+        *((0x11, path) for path in sorted(misses)),
+        (0x40, _D_WITNESS + b"/link-closure"),
+    )
+
+
+_D_RECORDS = _dependency_records()
+Row = tuple[int, int, bytes]
+
+
+def _read_d_rows(dep: bytes) -> tuple[Row, ...]:
+    """Walk L's fixed records after the caller checks type and extent."""
+    offset = 0
+    size = len(dep)
+    rows: list[Row] = []
+    for tag, expected in _D_RECORDS:
+        end = offset + 1 + len(expected)
+        if end >= size:
+            raise Rejected(f"truncated dependency record at byte {offset}")
+        if dep[offset] != tag:
+            raise Rejected(f"unexpected dependency tag at byte {offset}")
+        payload = dep[offset + 1:end]
+        if payload != expected:
+            raise Rejected(f"unexpected dependency payload at byte {offset}")
+        if dep[end] != 0:
+            raise Rejected(f"missing dependency terminator at byte {end}")
+        rows.append((offset, tag, payload))
+        offset = end + 1
+    _require(offset == size, "trailing dependency bytes")
+    return tuple(rows)
+
+
+def _read_d(dep: bytes) -> tuple[Row, ...]:
+    """Read only the exact binary dependency channel of historical witness L."""
+    _require(type(dep) is bytes, "dependency data must be exact bytes")
+    _require(len(dep) <= _D_LIMIT, "dependency data exceeds the log limit")
+    _require(len(dep) == _D_LENGTH, "unexpected dependency witness length")
+    return _read_d_rows(dep)

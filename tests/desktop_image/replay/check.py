@@ -1118,15 +1118,16 @@ def _collect_diagnostic(run, revision, mode, target, compiler, tools, mutations_
     before = link_capture.slot_inventory(slot, issues)
     _require(not issues and not before["entries"], f"capture slot is not fresh: {slot.root}")
     mode_before = link_capture.mode_inventory(slot, issues, products=False)
-    _require(not issues, f"unexpected capture mode inventory: {mode_before['path']}")
-    for output in command.outputs:
-        link_capture.require_absent(output, "capture output")
-    # Observe every supplied tool before enforcing strict single-link admission.
-    tool_ids = link_capture.tool_identities(tool_paths, issues)
     report = {"kind": "link-diagnostic", "accepted": False, "result": "failed", "mode": mode,
-              "target": target, "issues": issues, "toolIdentitiesBefore": tool_ids,
+              "target": target, "issues": issues,
               "slotBefore": before, "modeBefore": mode_before, "exit": None, "logComplete": False}
     try:
+        _require(not issues, f"unexpected capture mode inventory: {mode_before['path']}")
+        for output in command.outputs:
+            link_capture.require_absent(output, "capture output")
+        # Observe every supplied tool before enforcing strict single-link admission.
+        tool_ids = link_capture.tool_identities(tool_paths, issues)
+        report["toolIdentitiesBefore"] = tool_ids
         marks = link_capture.observed_tools(tool_paths, tool_ids)
         _require(compiler.name == "odin" and marks[0].identity[2] & 0o111, "invalid capture compiler executable")
     except (OSError, ValueError, RuntimeError) as error:
@@ -1211,7 +1212,8 @@ def _capture_evidence(folder, slot, before, returned, report):
     mode_after = link_capture.mode_inventory(slot, issues, products=True)
     report["modeAfter"] = mode_after
     mode_before = report["modeBefore"]
-    mode_directories = {entry["path"]: entry["identity"][:3] for entry in mode_before["entries"]}
+    mode_directories = {entry["path"]: entry["identity"][:3] for entry in mode_before["entries"]
+                        if entry["expected"]}
     mode_entries = {entry["path"]: entry["identity"] for entry in mode_after["entries"]
                     if entry["identity"] is not None}
     if (mode_after.get("identity", ())[:3] != mode_before["identity"][:3]
