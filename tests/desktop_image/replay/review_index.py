@@ -9,7 +9,8 @@ from typing import Any
 
 from corpus_compare import _decode
 from held import Mark, directory, read, recheck
-from inventory import Input, VECTOR_SHA, check_modes
+from inventory import Input, VECTOR_SHA
+import check_modes
 import review_schema_v1 as schema
 
 

@@ -1,5 +1,14 @@
 """Draft shape checks for already-decoded review data. See review-schema-v1.md."""
+from pathlib import Path
 import re
+import sys
+
+# Schema can be imported before the replay drivers bootstrap their paths.
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+try:
+    import check_modes
+finally:
+    del sys.path[0]
 
 MODEL = "specs/desktopimage.qnt"
 VECTOR_SHA = "ace3c6d0bd20ba3d3331b0d9e7a24af50c6f79080343da782fb397d715e1ed99"
@@ -452,7 +461,7 @@ def comparisons(value, pins):
 
 def validate(index, records, *, modes):
     """Check the draft shapes and joins without resolving paths or opening files."""
-    require(modes in (("none",), ("none", "speed")), "selected modes")
+    require(modes in (("none",), check_modes.given(("none", "speed"))), "selected modes")
     fields(index, ("version", "revision", "raven", "modes", *RECORDS), "index")
     literal(index["version"], 1, "index.version")
     hex_string(index["revision"], 40, "index.revision")

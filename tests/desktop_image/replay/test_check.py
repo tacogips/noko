@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import patch
 
 import check
+import check_modes
 from derive_inventory import (BATCH_SHA, CONSUMER_REVISION, HISTORICAL_PIN, HISTORICAL_RAVEN_SHA,
                               MODEL, MODEL_SHA, PINS, SOURCE_REVISION, digest, model_runs)
 from held import Archive, custody, decode_snapshot, read, recheck
@@ -23,6 +24,9 @@ from inventory import (HERE, MAX_BYTES, ROOT, VECTOR, VECTOR_SHA, Case, Entry, I
 import probes
 
 from alias_evidence import canonical, read_trace
+
+
+CHECKED, SPEED = check_modes.given(("none", "speed"))
 
 
 class ScratchTest(unittest.TestCase):
@@ -204,8 +208,8 @@ class ReviewTest(ScratchTest):
         with patch.dict(os.environ, {"ODIN_CHECK_RELEASE": "1"}):
             with self.assertRaisesRegex(Rejected, "review must cover each selected mode"):
                 self.load()
-            self.body["dependencies"]["speed"] = self.reviewed_closure
-            self.assertEqual(self.load(mode="speed")[-1], self.closure)
+            self.body["dependencies"][SPEED] = self.reviewed_closure
+            self.assertEqual(self.load(mode=SPEED)[-1], self.closure)
 
     def test_rejects_wrong_review_digest_and_missing_compiler_pin(self):
         with patch.dict(os.environ, {"ODIN_CHECK_RELEASE": ""}):
@@ -356,9 +360,9 @@ class OwnerPlanTest(ScratchTest):
 
     def test_live_paths_and_environments_in_both_modes(self):
         with patch.dict(os.environ, ODIN_CHECK_RELEASE="1"):
-            plan = self.owner_plan(("none", "speed"))
-            self.assertEqual(self.check_plan(plan), ("none", "speed"))
-        for mode in ("none", "speed"):
+            plan = self.owner_plan((CHECKED, SPEED))
+            self.assertEqual(self.check_plan(plan), (CHECKED, SPEED))
+        for mode in (CHECKED, SPEED):
             held, live = (tuple(command for command in plan.commands if command.label.startswith(
                 (f"{mode}-{prefix}-directed-", f"{mode}-{prefix}-random-"))) for prefix in ("held", "image"))
             self.assertEqual(sum(int(command.argv[1]) for command in live), 84620)
@@ -382,7 +386,7 @@ class OwnerPlanTest(ScratchTest):
                 self.assertEqual(command.products, (check.dispatch.Use(label, (entry.case.name,)),))
 
     def test_plan_refuses_changed_formal_or_replay_positions(self):
-        for release, modes in (("", ("none",)), ("1", ("none", "speed"))):
+        for release, modes in (("", ("none",)), ("1", (CHECKED, SPEED))):
             with patch.dict(os.environ, ODIN_CHECK_RELEASE=release):
                 plan = self.owner_plan(modes)
                 self.assertEqual(self.check_plan(plan), modes)
@@ -392,7 +396,7 @@ class OwnerPlanTest(ScratchTest):
                 directed = positions[f"{mode}-image-directed-0"]
                 random = positions[f"{mode}-image-random-0"]
                 last = roster[-1]
-                other_mode = "speed" if mode == "none" else "none"
+                other_mode = SPEED if mode == CHECKED else CHECKED
                 wrong_source = roster[directed].argv[-1]
                 for name, selected in (
                     ("omitted", roster[:-1]),
@@ -417,7 +421,7 @@ class OwnerPlanTest(ScratchTest):
         with patch.dict(os.environ, ODIN_CHECK_RELEASE=""):
             default_plan = self.owner_plan()
             with self.assertRaises(Rejected):
-                check.live_commands(self.root, self.plan, "speed")
+                check.live_commands(self.root, self.plan, SPEED)
         with patch.dict(os.environ, ODIN_CHECK_RELEASE="1"), self.assertRaises(Rejected):
             self.check_plan(default_plan)
 
@@ -448,10 +452,10 @@ class OwnerPlanTest(ScratchTest):
 
     def test_entire_plan_has_builds_rosters_probes_and_one_byte_mutation_per_mode(self):
         with patch.dict(os.environ, ODIN_CHECK_RELEASE="1"):
-            plan = self.owner_plan(("none", "speed"))
-            self.assertEqual(plan.probe_modes, ("none", "speed"))
+            plan = self.owner_plan((CHECKED, SPEED))
+            self.assertEqual(plan.probe_modes, (CHECKED, SPEED))
             self.assertEqual(tuple(command.mode for command in plan.preflights), plan.probe_modes)
-            for mode, mutation in zip(plan.probe_modes, plan.mutations, strict=True):
+            for mode, mutation in zip((CHECKED, SPEED), plan.mutations, strict=True):
                 commands = [command for command in plan.commands if command.mode == mode]
                 self.assertEqual([command.label for command in commands[:5]],
                                  [f"{mode}-{step}" for step in ("build-replay", "build-desktopimageTests",
@@ -476,8 +480,8 @@ class OwnerPlanTest(ScratchTest):
                 before["states"][2]["requested"]["#bigint"] = "0"
                 self.assertEqual(before, after)
                 self.assertEqual(sum(a != b for a, b in zip(self.fixture, edit, strict=True)), 1)
-            for label in ("none-build-replay", "none-test-desktopimageTests", "speed-test-replayTests",
-                          "speed-fixture-restored"):
+            for label in ("none-build-replay", "none-test-desktopimageTests", f"{SPEED}-test-replayTests",
+                          f"{SPEED}-fixture-restored"):
                 with self.subTest(omitted=label), self.assertRaisesRegex(Rejected, "ordered owner command"):
                     self.check_plan(replace(plan, commands=tuple(c for c in plan.commands if c.label != label)))
             for bad in (replace(plan, commands=plan.commands + plan.commands[:1]),

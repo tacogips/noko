@@ -11,6 +11,10 @@ import review_schema_v1 as schema
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
 import probes
+import check_modes
+
+
+CHECKED, SPEED = check_modes.given(("none", "speed"))
 
 
 def reject_number(token):
@@ -59,7 +63,7 @@ class ReviewSchemaV1Test(unittest.TestCase):
         path = HERE / "fixtures/review-v1-synthetic.json"
         self.bundle = decode_fixture(path.read_bytes())
 
-    def validate(self, bundle, modes=("none", "speed")):
+    def validate(self, bundle, modes=(CHECKED, SPEED)):
         schema.validate(bundle["index"], bundle["records"], modes=modes)
 
     def test_synthetic_bundle_in_both_policies(self):
@@ -70,9 +74,9 @@ class ReviewSchemaV1Test(unittest.TestCase):
 
         repinned["index"]["modes"] = ["none"]
         records = repinned["records"]
-        del records["diagnostic"]["dependencies"]["speed"]
-        del records["builds"]["byMode"]["speed"]
-        del records["rosters"]["byMode"]["speed"]
+        del records["diagnostic"]["dependencies"][SPEED]
+        del records["builds"]["byMode"][SPEED]
+        del records["rosters"]["byMode"][SPEED]
         pin_subordinates(repinned)
         self.validate(repinned, ("none",))
 
@@ -175,7 +179,7 @@ class ReviewSchemaV1Test(unittest.TestCase):
             (("index", "version"), 2),
             (("index", "raven"), ["2" * 40]),
             (("index", "revision"), "A" * 40),
-            (("index", "modes"), ["speed", "none"]),
+            (("index", "modes"), [SPEED, CHECKED]),
             (("index", "modes"), ["none", "none"]),
             (("index", "profile", "path"), "/synthetic/../profile"),
             (("index", "profile", "path"), "//synthetic/profile"),
@@ -246,10 +250,10 @@ class ReviewSchemaV1Test(unittest.TestCase):
             ("records", "profile", "lanes", "random", "metadata", "source"),
             ("records", "profile", "lanes", "random", "generated"),
             ("records", "profile", "lanes", "random", "generated", "timestamp", "current"),
-            ("records", "builds", "byMode", "speed"),
+            ("records", "builds", "byMode", SPEED),
             ("records", "builds", "byMode", "none", "desktopimageTests"),
             ("records", "builds", "byMode", "none", "desktopimageTests", "dependencies", "source_files", guard),
-            ("records", "builds", "byMode", "speed", "replayTests", "dependencies", "source_files", replay_test),
+            ("records", "builds", "byMode", SPEED, "replayTests", "dependencies", "source_files", replay_test),
             ("records", "rosters", "controls", 20),
             ("records", "rosters", "guards", 5),
             ("records", "transcripts", "samples", "random", "launch", "stderr"),

@@ -1,4 +1,4 @@
-"""Plan Desk replay lanes and run the saved native preflights."""
+"""Plan Desk replay lanes, run saved preflights and account for overlap failures."""
 
 import argparse
 from dataclasses import dataclass
@@ -74,6 +74,22 @@ OVERLAP_CONTROL = "overlap.overlap_strict_109_prefix_and_minimum_keep_historical
 OVERLAP_WITNESSES = (("minimum", "historical_109_min", 4), ("prefix", "historical_109_prefix", 13))
 OVERLAP_BASELINES = ("receipt.baseline", *(f"{stem}.baseline" for _, stem, _ in OVERLAP_WITNESSES))
 OVERLAP_ORIGINALS = "saved-overlap-109-originals"
+OVERLAP_ACCOUNTING = "saved-overlap-init-accounting"
+OVERLAP_ISOLATED = "saved-overlap-init-isolated"
+OVERLAP_CORPUS_SIZE = 1000
+OVERLAP_CORPUS_KEY = "3b31a9c5d9e02dcb91996a84a5661b99f19a37be0847ccf7a7360dc8b0659e16"
+OVERLAP_BATCH_PIN = (5734029, "157fcb609e47c23f7441f233044ceae09108bf0fe4a247ab80c0684fc60d94c2")
+OVERLAP_BATCH_TRACE = "109.itf.json"
+OVERLAP_BATCH_ORDINAL = 12
+OVERLAP_BATCH_MODEL_BYTES = 22912
+OVERLAP_DRIVER_SHA = "db129ed80c015adbf2c49ab5cb7e55136fac9f7bb4cca87baedd3d9499cdd157"
+_OVERLAP_HISTORY = "/Volumes/NVME 4TB/builds/raven/noko-56eb72958994863e"
+OVERLAP_SIM_PARENT = _OVERLAP_HISTORY + "/native-proofs/desk-overlap10.ip76sdxh/sim"
+OVERLAP_PRIOR_PARENT = _OVERLAP_HISTORY + "/native-proofs/desk-overlap6.ydrb0og3/sim"
+OVERLAP_RESULT_PATH = "/Volumes/NVME 4TB/builds/noko-slices/slots/evidence/3b31a9c5d9e0.dvzd186z/result.json"
+ISOLATED_STATUS = {"diagnosticOnly": True, "batchExecuted": False, "originalEvidence": "unverified",
+                   "strictGate": "open", "durableClaim": "failed"}
+OVERLAP_CORPUS_COUNTS = {"passed": 944, "completeRows": 58013, "failures": 56, "suffix": 2931}
 OVERLAP_ORIGINAL_ROWS = 61
 OVERLAP_ORIGINAL_FAILURE = 12
 OVERLAP_ORIGINAL_BYTES = 100153
@@ -350,7 +366,7 @@ def directed_command(binary: Path, lane: Path, model: str, inputs: tuple[evidenc
                      mode: str) -> evidence.Command:
     """Plan one positive directed lane using pins from an independent generation receipt."""
     cases = directed_cases(model)
-    require(mode in ("none", "speed"), "invalid Odin mode")
+    require(mode in check_modes.given(("none", "speed")), "invalid Odin mode")
     evidence._canonical(binary)
     names = tuple(f"{name}.itf.json" for name, _ in cases)
     exact_inventory(lane, names)
@@ -394,7 +410,7 @@ def commands(binary: Path, lane: Path, producer: str, cases: tuple[Case, ...],
              mode: str) -> tuple[evidence.Command, ...]:
     inputs = fixtures(lane, producer, cases)
     evidence._canonical(binary)
-    require(mode in ("none", "speed"), "invalid Odin mode")
+    require(mode in check_modes.given(("none", "speed")), "invalid Odin mode")
     plan = []
     for item in inputs:
         expected_exit = int(item.path.name == "serial-ceiling.itf.json")
@@ -522,7 +538,7 @@ def build(odin, package, binary, mode, scratch, output, source, loads=(), *, tes
 
 
 def preflight(odin, scratch, output, mode):
-    require(mode in ("none", "speed"), "invalid Odin mode")
+    require(mode in check_modes.select(("none", "speed")), "invalid Odin mode")
     originals = HANDOFF / "testdata"
     inputs = fixtures(originals, PRODUCER, CASES)
     entry, tests = REPLAY / "main_darwin.odin", HANDOFF / "replay_darwin_test.odin"
@@ -666,6 +682,7 @@ def invoke_overlap(scratch, output, check_inputs, label, argv, verdict):
         require(sorted(path.name for path in work.iterdir()) == ["home"],
                 f"native scratch was not closed: {output}/{label}")
         verdict(*result)
+        return result
 
 
 def run_overlap_cases(runner, lane, plan, mode, scratch, output, check_inputs):
@@ -680,7 +697,7 @@ def run_overlap_cases(runner, lane, plan, mode, scratch, output, check_inputs):
 
 
 def overlap_preflight(odin, scratch, output, mode):
-    require(mode in ("none", "speed"), "invalid Odin mode")
+    require(mode in check_modes.select(("none", "speed")), "invalid Odin mode")
     # The public consumer explicitly selects historical initialization in a sim lane.
     lane = output / "sim"
     trace_marks, plan, missing = stage_overlap_witnesses(lane)
@@ -725,34 +742,43 @@ def absolute_path(value, label):
     return path
 
 
-def overlap_generation(case, receipt, manifest, trace_mark):
+def overlap_generation_inputs(case, receipt, manifest, count):
     origin = receipt["origin109"]
-    key = origin["key"]
     models = origin["input"]
     if case == "current":
-        key = receipt["summaries"]["sim"]["producer"]
+        key = receipt["summaries"]["sim"].get("producer")
         changes = {**OVERLAP_CURRENT_MODEL_CHANGES, OVERLAP_MODEL: receipt["sha256"]}
         models = {path: {**pin, "sha256": changes.get(path, pin["sha256"])} for path, pin in models.items()}
+    else:
+        key = origin.get("key")
+    require(type(key) is str and re.fullmatch(r"[0-9a-f]{64}", key)
+            and type(manifest) is dict and manifest.get("key") == key,
+            f"wrong overlap generation key: {case}")
     inputs = manifest["inputs"]
     # Match the generation manifest's evidence-key encoding.
     digest = evidence._digest(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode())
-    require(manifest["key"] == digest == key, f"wrong overlap generation key: {case}")
+    require(digest == key, f"wrong overlap generation key: {case}")
     require(inputs["files"] == models and inputs["raven"] == origin["raven"],
             f"wrong overlap generation models or Raven commit: {case}")
     require(evidence._json([manifest[k] for k in ("result", "exit", "processExit", "cleanup")])
             == evidence._json(["passed", 0, 0, "complete"]), f"unsuccessful overlap generation: {case}")
-    require(inputs["argv"] == origin["argv"] and len(manifest["products"]) == 1000,
+    require(inputs["argv"] == origin["argv"] and len(manifest["products"]) == count,
             f"wrong overlap generation arguments or product count: {case}")
+    return key, inputs["raven"], models
+
+
+def overlap_generation(case, receipt, manifest, trace_mark):
+    key, raven, models = overlap_generation_inputs(case, receipt, manifest, 1000)
     products = [item for item in manifest["products"] if Path(item["path"]).name == "109.itf.json"]
     require(len(products) == 1, f"expected one overlap generation product 109.itf.json: {case}")
     product = products[0]
     # Recorded paths bind the product to the producer. Only explicit local copies are read.
     location = absolute_path(product["path"], f"{case} recorded product")
-    argv = origin["argv"][:-1] + [str(location.parent / "{seq}.itf.json")]
+    argv = receipt["origin109"]["argv"][:-1] + [str(location.parent / "{seq}.itf.json")]
     require(manifest["argv"] == argv and
             (product["length"], product["sha256"]) == (trace_mark["length"], trace_mark["sha256"]),
             f"wrong overlap generation product binding: {case}")
-    return {"key": key, "raven": inputs["raven"], "models": models, "product": product}
+    return {"key": key, "raven": raven, "models": models, "product": product}
 
 
 def stage_overlap_originals(lane, sources):
@@ -812,7 +838,7 @@ def stage_overlap_originals(lane, sources):
 
 
 def overlap_originals_preflight(odin, scratch, output, mode, sources):
-    require(mode in ("none", "speed"), "invalid Odin mode")
+    require(mode in check_modes.select(("none", "speed")), "invalid Odin mode")
     lane = output / "sim"
     trace_marks, staged, plan = stage_overlap_originals(lane, sources)
     overlap = REPLAY / "overlap"
@@ -842,6 +868,444 @@ def overlap_originals_preflight(odin, scratch, output, mode, sources):
     return {"replays": plan, "oldNativeLogs": "missing"}
 
 
+def overlap_action(event, index):
+    # These are the choice operands from overlap.step. The recorded projection
+    # and verdict fields are deliberately outside the predictor's inputs.
+    message = f"illegal overlap action at row {index}"
+    require(type(event) is dict and type(event.get("op")) is str, message)
+    operands = []
+    for name in ("target", "arg"):
+        wrapped = event.get(name)
+        require(type(wrapped) is dict and wrapped.keys() == {"#bigint"}, message)
+        value = wrapped["#bigint"]
+        require(type(value) is str and re.fullmatch(r"0|[1-9][0-9]?", value), message)
+        operands.append(int(value))
+    op, (target, arg) = event["op"], operands
+    if index == 0:
+        legal = (op, target, arg) == ("init", 0, 0)
+    elif op == "probe":
+        legal = (1 <= target <= 22 and arg == 0) or (target == 1 and 1 <= arg <= 3)
+    else:
+        bounds = {
+            "Run": (1, 4, 1), "Reload": (1, 2, 0), "freezeTwo": (1, 1, 0),
+            "Start": (1, 4, 0), "Cancel": (1, 4, 1), "Settle": (1, 4, 2),
+            "slotProbe": (2, 3, 0),
+        }
+        low, high, max_arg = bounds.get(op, (1, 0, 0))
+        legal = low <= target <= high and arg <= max_arg
+    require(legal, message)
+    return op, target, arg
+
+
+def predict_overlap_failure(states):
+    actions = [overlap_action(row["last"], index) for index, row in enumerate(states)]
+    selection, captured = 1, None
+    for index, (op, target, arg) in enumerate(actions[1:], 1):
+        if op == "freezeTwo":
+            require(captured is None, f"second overlap freeze at row {index}")
+            captured = selection
+        elif op == "Reload":
+            selection = target
+        elif op in ("probe", "slotProbe"):
+            require(selection == 1 and captured is None, f"illegal overlap probe at row {index}")
+        elif op == "Run":
+            require(target == 1 and (arg == 0 or captured is not None),
+                    f"illegal first overlap Run at row {index}")
+            # Under init this Run always appends. The ordinal cannot return
+            # to 1, so no later Run can produce the first discrepancy.
+            return index if arg == 1 and selection != captured else None
+    raise evidence.Rejected("missing overlap Run")
+
+
+@dataclass(frozen=True)
+class OrderEntry:
+    index: int
+    recorded_path: str
+    length: int
+    sha256: str
+
+
+@dataclass(frozen=True)
+class DerivedOrder:
+    entries: tuple[OrderEntry, ...]
+
+
+@dataclass(frozen=True)
+class PlanTrace:
+    first: int | None
+    word: tuple[tuple[str, int, int], ...]
+
+
+@dataclass(frozen=True)
+class PinnedBatch:
+    names: tuple[str, ...]
+    mark: dict[str, object]
+    traces: tuple[PlanTrace, ...] | None = None
+
+
+@dataclass(frozen=True)
+class IsolatedOnly:
+    pass
+
+
+def derive_sim_order(products, recorded_parent):
+    # The common parent cannot affect the driver's ascending path-string order.
+    names = tuple(f"{index}.itf.json" for index in range(OVERLAP_CORPUS_SIZE))
+    require(set(products) == set(names), "wrong overlap order product inventory")
+    return DerivedOrder(tuple(
+        OrderEntry(index, f"{recorded_parent}/{name}", products[name]["length"], products[name]["sha256"])
+        for index, name in sorted(enumerate(names), key=lambda item: item[1])
+    ))
+
+
+def overlap_batch_document(path, summary):
+    size, sha256 = OVERLAP_BATCH_PIN
+    require(summary.get("plan") == {"length": size, "sha256": sha256}, "wrong overlap batch plan receipt")
+    try:
+        mark, data = evidence._read(path, data=True, limit=size)
+    except FileNotFoundError as error:
+        raise evidence.Rejected(f"strict gate open, original overlap batch plan unavailable: {path}") from error
+    require((mark["length"], mark["sha256"]) == (size, sha256), "overlap batch plan bytes changed")
+    return evidence._decode(data), mark
+
+
+def overlap_argv_order(argv, names):
+    require(type(argv) is list and len(argv) == len(names) + 2
+            and all(type(arg) is str for arg in argv) and argv[1] == "overlap",
+            "strict gate open, original overlap plan has no supported batch argv")
+    paths = tuple(Path(arg) for arg in argv[2:])
+    order = tuple(path.name for path in paths)
+    require(set(order) == set(names) and len(set(order)) == len(order)
+            and len({path.parent for path in paths}) == 1
+            and all(path.parent.name == "sim" and arg == str(path) and ".." not in path.parts
+                    for arg, path in zip(argv[2:], paths, strict=True)),
+            "wrong original overlap batch operands")
+    return order
+
+
+def plan_descriptor(value, label, limit):
+    require(type(value) is dict and value.keys() == {"path", "length", "sha256"}
+            and type(value["path"]) is str and type(value["length"]) is int
+            and 0 < value["length"] <= limit and type(value["sha256"]) is str
+            and re.fullmatch(r"[0-9a-f]{64}", value["sha256"]), f"invalid overlap plan {label} descriptor")
+    return value
+
+
+def plan_trace(entry):
+    rows = OVERLAP_ORIGINAL_ROWS
+    first, runs, word = entry["first"], entry["runs"], entry["word"]
+    require(first is None or (type(first) is int and 0 < first < rows), "invalid overlap plan first")
+    require(type(word) is list and len(word) == rows, "invalid overlap plan word")
+    actions = []
+    for index, action in enumerate(word):
+        require(type(action) is list and len(action) == 3 and type(action[0]) is str
+                and all(type(value) is int and 0 <= value <= 99 for value in action[1:]),
+                f"invalid overlap plan word at row {index}")
+        op, target, arg = action
+        actions.append(overlap_action({"op": op, "target": {"#bigint": str(target)},
+                                       "arg": {"#bigint": str(arg)}}, index))
+    run_indices = [index for index, (op, _, _) in enumerate(actions) if op == "Run"]
+    require(type(runs) is list and len(runs) == len(run_indices) and runs, "invalid overlap plan Run inventory")
+    reasons = ("Busy", "Unselected", "Exhausted", "Stale", "Reserve")
+    for index, run in zip(run_indices, runs, strict=True):
+        require(type(run) is list and len(run) == 4 and type(run[0]) is int and run[0] == index
+                and all(type(reason) is str and reason in reasons for reason in run[1:]),
+                f"invalid overlap plan Run at row {index}")
+    require(first == next((index for index, historical, _, writer in runs
+                           if historical == "Reserve" and writer == "Stale"), None),
+            "overlap plan first disagrees with Run entries")
+    return PlanTrace(first, tuple(actions))
+
+
+def read_pinned_batch(plan, mark, receipt, names, products):
+    if type(plan) is dict and plan.keys() == {"argv"}:
+        return PinnedBatch(overlap_argv_order(plan["argv"], names), mark)
+    require(type(plan) is dict and plan.keys() == {"model", "commit", "exe", "producer", "mode", "files"},
+            "strict gate open, original overlap plan has no supported batch argv or producer shape")
+    require(plan["mode"] == "sim" and type(plan["commit"]) is str and re.fullmatch(r"[0-9a-f]{40}", plan["commit"]),
+            "invalid overlap plan mode or commit")
+    model = plan_descriptor(plan["model"], "model", FILE_LIMIT)
+    require(model == {"path": OVERLAP_MODEL, "length": OVERLAP_BATCH_MODEL_BYTES, "sha256": receipt["sha256"]},
+            "wrong overlap plan model")
+    exe = plan_descriptor(plan["exe"], "executable", FILE_LIMIT)
+    executable = absolute_path(exe["path"], "recorded overlap executable")
+    require(executable.name and {key: exe[key] for key in ("length", "sha256")} == receipt["strict"]["executable"],
+            "wrong overlap plan executable")
+    producer = plan["producer"]
+    require(type(producer) is list and len(producer) == 1 and type(producer[0]) is list
+            and len(producer[0]) == 2 and producer[0][0] == receipt["summaries"]["sim"]["producer"],
+            "wrong overlap plan producer")
+    result = plan_descriptor(producer[0][1], "producer result", LOG_LIMIT)
+    size, sha256 = OVERLAP_GENERATION_PINS["current"]
+    require(result == {"path": OVERLAP_RESULT_PATH, "length": size, "sha256": sha256},
+            "wrong overlap plan producer result")
+
+    files = plan["files"]
+    require(type(files) is list and len(files) == len(names), "wrong overlap plan file inventory")
+    inputs, traces = [], []
+    for name, entry in zip(names, files, strict=True):
+        require(type(entry) is dict and entry.keys() == {"input", "prior", "first", "runs", "word"},
+                f"invalid overlap plan file entry: {name}")
+        current = plan_descriptor(entry["input"], "input", LOG_LIMIT)
+        prior = plan_descriptor(entry["prior"], "prior", LOG_LIMIT)
+        path = absolute_path(current["path"], "recorded overlap input")
+        origin = absolute_path(prior["path"], "recorded prior overlap input")
+        require(path.name == origin.name == name and path.parent.name == origin.parent.name == "sim"
+                and str(path.parent) == OVERLAP_SIM_PARENT and str(origin.parent) == OVERLAP_PRIOR_PARENT,
+                f"wrong overlap plan input or prior path: {name}")
+        require(all(current[key] == products[name][key] for key in ("length", "sha256")),
+                f"wrong overlap plan product binding: {name}")
+        if name == OVERLAP_BATCH_TRACE:
+            require((prior["length"], prior["sha256"]) ==
+                    (OVERLAP_ORIGINAL_BYTES, receipt["strict"]["attempts"]["original"]["sha256"]),
+                    "wrong overlap plan prior witness binding")
+        inputs.append(OrderEntry(len(inputs), current["path"], current["length"], current["sha256"]))
+        traces.append(plan_trace(entry))
+    ordered = tuple(sorted(inputs, key=lambda entry: entry.recorded_path))
+    parent = str(Path(inputs[0].recorded_path).parent)
+    require(ordered == derive_sim_order(products, parent).entries, "wrong recorded overlap batch sort")
+    return PinnedBatch(tuple(names[entry.index] for entry in ordered), mark, tuple(traces))
+
+
+def overlap_corpus_manifest(path, receipt, names):
+    size, sha256 = OVERLAP_GENERATION_PINS["current"]
+    mark, data = evidence._read(path, data=True, limit=size)
+    require((mark["length"], mark["sha256"]) == (size, sha256), "overlap corpus manifest bytes changed")
+    manifest = evidence._decode(data)
+    require(type(manifest) is dict and manifest.get("key") == OVERLAP_CORPUS_KEY,
+            "wrong overlap corpus generation key")
+    overlap_generation_inputs("current", receipt, manifest, len(names))
+    destination = absolute_path(manifest["argv"][-1], "recorded overlap output template")
+    recorded = destination.parent
+    require(manifest["argv"] == receipt["origin109"]["argv"][:-1] + [str(recorded / "{seq}.itf.json")],
+            "wrong overlap corpus generation output binding")
+    products = {}
+    for product in manifest["products"]:
+        product_path = absolute_path(product["path"], "recorded overlap product")
+        name = product_path.name
+        require(product_path.parent == recorded and name not in products
+                and type(product["length"]) is int and 0 < product["length"] <= LOG_LIMIT
+                and type(product["sha256"]) is str and re.fullmatch(r"[0-9a-f]{64}", product["sha256"]),
+                f"invalid or duplicate overlap product: {product_path}")
+        products[name] = product
+    require(set(products) == set(names), "wrong overlap manifest product inventory")
+    witness = products[OVERLAP_BATCH_TRACE]
+    require((witness["length"], witness["sha256"])
+            == (OVERLAP_ORIGINAL_BYTES, receipt["strict"]["attempts"]["current"]["sha256"]),
+            "wrong overlap corpus 109 product binding")
+    return products, mark
+
+
+def stage_overlap_corpus(lane, products_dir, products, names, summary):
+    exact_inventory(products_dir, names)
+    evidence._mkdir(lane)
+    sources, staged, predictions, negatives = [], [], {}, []
+    rows = OVERLAP_ORIGINAL_ROWS
+    for index, name in enumerate(names):
+        product = products[name]
+        source, data = evidence._read(products_dir / name, data=True, limit=product["length"])
+        require((source["length"], source["sha256"]) == (product["length"], product["sha256"]),
+                f"overlap product bytes changed: {name}")
+        try:
+            evidence._trace(data, OVERLAP_MODEL, None, _DIRECTED_VARS["overlap"], rows, rows)
+            states = evidence._decode(data)["states"]
+            require(all(row["lockedWriter"] is False for row in states), "wrong overlap corpus start")
+            failure = predict_overlap_failure(states)
+        except ValueError as error:
+            raise evidence.Rejected(f"{name}: {error}") from error
+        if failure is not None:
+            negatives.append([index, failure, source["sha256"]])
+        predictions[name] = {"index": index, "trace": name, "sha256": source["sha256"], "rows": rows,
+                             "predicted": {"exit": int(failure is not None), "firstFailure": failure},
+                             "fullyComparedRows": rows if failure is None else failure,
+                             "failedRows": int(failure is not None),
+                             "unexecutedRows": 0 if failure is None else rows - failure - 1}
+        copy = evidence._write(lane / name, data)
+        require((copy["length"], copy["sha256"]) == (source["length"], source["sha256"]),
+                f"staged overlap product bytes changed: {name}")
+        sources.append(source)
+        staged.append(copy)
+    require(evidence._json(negatives) == evidence._json(summary["negative"]),
+            "overlap predictions disagree with the receipt failure ledger")
+    counts = {"passed": len(names) - len(negatives),
+              "completeRows": sum(row["fullyComparedRows"] for row in predictions.values()),
+              "failures": len(negatives),
+              "suffix": sum(row["unexecutedRows"] for row in predictions.values())}
+    require(counts == summary["counts"] == OVERLAP_CORPUS_COUNTS, "wrong overlap corpus row totals")
+    return sources, staged, predictions, counts
+
+
+def overlap_corpus_preflight(odin, scratch, output, mode, manifest, products_dir, batch_plan):
+    require(mode in check_modes.select(("none", "speed")), "invalid Odin mode")
+    receipt, receipt_marks = overlap_receipt()
+    summary = receipt["summaries"]["sim"]
+    plan, plan_mark = overlap_batch_document(batch_plan, summary)
+    names = tuple(f"{index}.itf.json" for index in range(OVERLAP_CORPUS_SIZE))
+    products, manifest_mark = overlap_corpus_manifest(manifest, receipt, names)
+    request = read_pinned_batch(plan, plan_mark, receipt, names, products)
+    return _run_sim_corpus(odin, scratch, output, mode, receipt_marks, summary,
+                           products_dir, products, manifest_mark, request)
+
+
+def overlap_isolated_preflight(odin, scratch, output, mode, manifest, products_dir):
+    require(mode in check_modes.select(("none", "speed")), "invalid Odin mode")
+    receipt, receipt_marks = overlap_receipt()
+    names = tuple(f"{index}.itf.json" for index in range(OVERLAP_CORPUS_SIZE))
+    products, manifest_mark = overlap_corpus_manifest(manifest, receipt, names)
+    return _run_sim_corpus(odin, scratch, output, mode, receipt_marks, receipt["summaries"]["sim"],
+                           products_dir, products, manifest_mark, IsolatedOnly())
+
+
+def check_pinned_trace_words(traces, staged, predictions):
+    for trace, mark in zip(traces, staged, strict=True):
+        name = Path(mark["path"]).name
+        states = evidence._decode(evidence._intact(mark, private=True, data=True))["states"]
+        word = tuple(overlap_action(row["last"], index) for index, row in enumerate(states))
+        require(trace.word == word, f"overlap plan word disagrees with staged actions: {name}")
+        require(trace.first == predictions[name]["predicted"]["firstFailure"],
+                f"overlap plan first disagrees with staged prediction: {name}")
+
+
+def write_derived_order(output, products, predictions):
+    order = derive_sim_order(products, OVERLAP_SIM_PARENT)
+    entries = []
+    for ordinal, entry in enumerate(order.entries):
+        name = f"{entry.index}.itf.json"
+        entries.append({"ordinal": ordinal, "index": entry.index, "trace": name,
+                        "recordedPath": entry.recorded_path, "length": entry.length, "sha256": entry.sha256})
+    stop = next(({"ordinal": entry["ordinal"], "index": entry["index"], "trace": entry["trace"],
+                  "firstFailure": predictions[entry["trace"]]["predicted"]["firstFailure"]}
+                 for entry in entries if predictions[entry["trace"]]["predicted"]["exit"]), None)
+    return evidence._write(output / "derived-order.json", evidence._json({
+        "kind": "derived", "observed": False, "rule": "ascending Python string order of input.path",
+        "provenance": {"driver": "ovall.py", "driverSha256": OVERLAP_DRIVER_SHA,
+                       "historicalParent": OVERLAP_SIM_PARENT, "historicalPaths": "transcribed, unverified",
+                       "receiptSha256": OVERLAP_RECEIPT_SHA, "producer": OVERLAP_CORPUS_KEY},
+        "predictedStop": stop, "entries": entries,
+    }))
+
+
+def overlap_process_marks(log):
+    return tuple(evidence._describe(log / name, limit=LOG_LIMIT, private=True, empty=empty)
+                 for name, empty in (("process.json", False), ("stdout.log", True), ("stderr.log", True)))
+
+
+def _run_sim_corpus(odin, scratch, output, mode, receipt_marks, summary, products_dir, products, manifest_mark,
+                    request: PinnedBatch | IsolatedOnly):
+    require(isinstance(request, (PinnedBatch, IsolatedOnly)), "unsupported overlap corpus request")
+    names = tuple(f"{index}.itf.json" for index in range(OVERLAP_CORPUS_SIZE))
+    lane = output / "sim"
+    sources, staged, predictions, counts = stage_overlap_corpus(lane, products_dir, products, names, summary)
+    external = tuple(mark for _, mark in receipt_marks)
+    if isinstance(request, PinnedBatch):
+        external += (request.mark,)
+        if request.traces is not None:
+            check_pinned_trace_words(request.traces, staged, predictions)
+        first = next((name for name in request.names if predictions[name]["predicted"]["exit"]), None)
+        require(first == OVERLAP_BATCH_TRACE and predictions[first]["predicted"]["firstFailure"] == OVERLAP_ORIGINAL_FAILURE
+                and type(summary.get("firstUnfilteredExit")) is int and summary["firstUnfilteredExit"] == 1,
+                "wrong first failure in original overlap batch order")
+        ordinal = request.names.index(first)
+        if request.traces is not None:
+            require(ordinal == OVERLAP_BATCH_ORDINAL, "wrong first failure ordinal in original overlap batch order")
+    external += (manifest_mark,)
+
+    entry = REPLAY / "main_darwin.odin"
+    required = (entry, REPLAY / "overlap/replay_darwin.odin", REPLAY / "overlap/wire_darwin.odin")
+    archive = ROOT / SQLITE
+    fixed = (odin, archive, *required, *(ROOT / name for name in PYTHON_INPUTS))
+    seals = tuple(file_mark(path) for path in fixed)
+    closure = ()
+    published = ()
+    runner = output / "deskproof"
+
+    def check_fixed(stage):
+        check_marks(seals, stage)
+        evidence._canonical(archive)
+        for mark in external:
+            evidence._intact(mark)
+        for mark in published:
+            evidence._intact(mark, private=True)
+
+    def check_corpus(stage):
+        check_fixed(stage)
+        check_marks(closure, stage)
+        exact_inventory(products_dir, names)
+        evidence._directory(lane, names)
+        for source, copy in zip(sources, staged, strict=True):
+            evidence._intact(source)
+            evidence._intact(copy, private=True)
+
+    if isinstance(request, IsolatedOnly):
+        published += (write_derived_order(output, products, predictions),)
+    check_corpus("before corpus replay build")
+    closure = build(odin, REPLAY, runner, mode, scratch, output, required)
+    seals += closure[-2:]  # Dependency graph and runner. Check the full closure at corpus boundaries.
+    check_corpus("during corpus replay build")
+    log_marks = list(overlap_process_marks(output / "deskproof-build"))
+    inputs_mark = evidence._write(output / "inputs.json", evidence._json({
+        "fixed": [*external, *seals], "buildClosure": closure, "products": sources, "staged": staged,
+    }))
+    predictions_mark = evidence._write(output / "predictions.json", evidence._json(list(predictions.values())))
+    published += (inputs_mark, predictions_mark)
+    if isinstance(request, PinnedBatch):
+        failure_path = lane / first
+        failure, _ = overlap_lines(failure_path, OVERLAP_ORIGINAL_FAILURE)
+        command = evidence.Command("init-batch", (str(runner), "overlap", *(str(lane / name) for name in request.names)),
+                                   ROOT, (), (), 60, mode=mode, exit=1,
+                                   lines=(failure, f"deskproof overlap: failed trace {ordinal} at {failure_path}"))
+        batch_exit, _, _ = invoke_overlap(scratch, output, check_corpus, command.label, command.argv,
+                                          lambda *result: replay_verdict(command, *result))
+        log_marks.extend(overlap_process_marks(output / command.label))
+
+    records = []
+    for name, source, copy in zip(names, sources, staged, strict=True):
+        row = predictions[name]
+        expected = row["predicted"]
+        path = lane / name
+        command = evidence.Command(f"init-{row['index']}", (str(runner), "overlap", str(path)),
+                                   ROOT, (), (), 60, mode=mode, exit=expected["exit"],
+                                   lines=overlap_lines(path, expected["firstFailure"]))
+
+        def check_active(stage):
+            check_fixed(stage)
+            evidence._intact(source)
+            evidence._intact(copy, private=True)
+
+        status, _, _ = invoke_overlap(scratch, output, check_active, command.label, command.argv,
+                                      lambda *result: replay_verdict(command, *result))
+        # The matched diagnostic supplies the failure row when the exit is 1.
+        observed = {"exit": status, "firstFailure": expected["firstFailure"]}
+        row = {**row, "observed": observed, "process": str(output / command.label / "process.json"),
+               "source": source, "staged": copy}
+        log = output / command.label
+        log_marks.extend(overlap_process_marks(log))
+        log_marks.append(evidence._write(log / "accounting.json", evidence._json(row)))
+        records.append(row)
+    check_corpus("after isolated overlap replays")
+    for mark in log_marks:
+        evidence._intact(mark, private=True)
+    observed_totals = dict.fromkeys(counts, 0)
+    for row in records:
+        observed = row["observed"]
+        if observed["exit"] == 0:
+            observed_totals["passed"] += 1
+            observed_totals["completeRows"] += OVERLAP_ORIGINAL_ROWS
+        else:
+            observed_totals["failures"] += 1
+            observed_totals["completeRows"] += observed["firstFailure"]
+            observed_totals["suffix"] += OVERLAP_ORIGINAL_ROWS - observed["firstFailure"] - 1
+    require(observed_totals == counts and len(records) == len(names)
+            and sum(observed_totals[key] for key in ("completeRows", "failures", "suffix"))
+            == len(names) * OVERLAP_ORIGINAL_ROWS, "wrong observed overlap corpus row totals")
+    results = {"counts": observed_totals, "replays": records}
+    if isinstance(request, IsolatedOnly):
+        return {**results, **ISOLATED_STATUS, "derivedOrder": str(output / "derived-order.json")}
+    return {**results, "strictGate": "open", "durableClaim": "failed",
+            "batch": {"exit": batch_exit, "trace": first, "position": ordinal, "firstFailure": OVERLAP_ORIGINAL_FAILURE,
+                      "process": str(output / "init-batch/process.json")}}
+
+
 def raven_output_root():
     value = os.environ.get("RAVEN_OUTPUT_DIR")
     if value is None:
@@ -866,25 +1330,50 @@ def raven_output_root():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("scope", choices=("saved-handoff", "saved-overlap-109", OVERLAP_ORIGINALS))
+    parser.add_argument("scope", choices=("saved-handoff", "saved-overlap-109", OVERLAP_ORIGINALS,
+                                          OVERLAP_ACCOUNTING, OVERLAP_ISOLATED))
     parser.add_argument("--odin", type=Path, required=True, help="resolved pinned Odin executable")
     parser.add_argument("--scratch-parent", type=Path, required=True, help="resolved odin_paths.py output")
     parser.add_argument("--output", required=True, help="new canonical directory under the Raven output root")
     for case in OVERLAP_GENERATION_PINS:
         parser.add_argument(f"--{case}-trace", help=f"absolute path to the recovered {case} trace")
         parser.add_argument(f"--{case}-manifest", help=f"absolute path to the immutable {case} generation receipt")
+    parser.add_argument("--products", help="absolute directory containing the 1000 sealed init products")
+    parser.add_argument("--batch-plan", help="absolute path to the original ordered init batch plan")
     options = parser.parse_args(argv)
     title = {"saved-handoff": "Saved handoff", "saved-overlap-109": "Saved overlap 109",
-             OVERLAP_ORIGINALS: "Saved overlap 109 originals"}[options.scope]
+             OVERLAP_ORIGINALS: "Saved overlap 109 originals",
+             OVERLAP_ACCOUNTING: "Saved overlap init accounting",
+             OVERLAP_ISOLATED: "Saved overlap init isolated diagnostic"}[options.scope]
+    diagnostic = "Batch was not run. Original evidence is unverified. Durable claim failed. Strict gate remains open."
     try:
         sources = ((options.original_trace, options.original_manifest), (options.current_trace, options.current_manifest))
         if options.scope == OVERLAP_ORIGINALS:
             require(all(value is not None for pair in sources for value in pair),
                     "both original and current trace and manifest paths are required")
             sources = tuple(tuple(absolute_path(value, "overlap original input") for value in pair) for pair in sources)
+        elif options.scope == OVERLAP_ACCOUNTING:
+            require(options.current_manifest and options.products and options.batch_plan,
+                    "strict gate open, current manifest, products and original batch plan are required")
+            require(options.current_trace is None and all(value is None for value in sources[0]),
+                    f"original and single-trace inputs require the {OVERLAP_ORIGINALS} scope")
+            corpus = tuple(absolute_path(value, "overlap corpus input")
+                           for value in (options.current_manifest, options.products, options.batch_plan))
+            require(os.environ.get("RAVEN_OUTPUT_DIR"), "accounting requires an explicit RAVEN_OUTPUT_DIR")
+        elif options.scope == OVERLAP_ISOLATED:
+            require(options.batch_plan is None, "isolated diagnostic refuses --batch-plan")
+            require(options.current_trace is None and all(value is None for value in sources[0]),
+                    f"original and single-trace inputs require the {OVERLAP_ORIGINALS} scope")
+            require(options.current_manifest and options.products, "current manifest and products are required")
+            corpus = tuple(absolute_path(value, "overlap corpus input")
+                           for value in (options.current_manifest, options.products))
+            require(os.environ.get("RAVEN_OUTPUT_DIR"), "isolated diagnostic requires an explicit RAVEN_OUTPUT_DIR")
         else:
             require(all(value is None for pair in sources for value in pair),
                     f"trace and manifest paths require the {OVERLAP_ORIGINALS} scope")
+        if options.scope not in (OVERLAP_ACCOUNTING, OVERLAP_ISOLATED):
+            require(options.products is None and options.batch_plan is None,
+                    f"products and batch plan paths require the {OVERLAP_ACCOUNTING} scope")
         require(sys.platform == "darwin", f"{title.lower()} preflight requires Darwin")
         evidence._canonical(options.odin)
         require(os.access(options.odin, os.X_OK), "Odin executable is unavailable")
@@ -904,14 +1393,33 @@ def main(argv=None):
                 results = {"replays": [case.name for case in CASES], "controls": [name for name, _ in CONTROLS]}
             elif options.scope == "saved-overlap-109":
                 results = overlap_preflight(options.odin, Path(scratch), output, mode)
-            else:
+            elif options.scope == OVERLAP_ORIGINALS:
                 results = overlap_originals_preflight(options.odin, Path(scratch), output, mode, sources)
+            elif options.scope == OVERLAP_ACCOUNTING:
+                results = overlap_corpus_preflight(options.odin, Path(scratch), output, mode, *corpus)
+            elif options.scope == OVERLAP_ISOLATED:
+                results = overlap_isolated_preflight(options.odin, Path(scratch), output, mode, *corpus)
         evidence._write(output / "preflight.json", evidence._json({
             "scope": options.scope, "mode": mode, "exit": 0, **results,
         }))
-        print(f"{title} preflight passed. Logs at {output}")
+        if options.scope == OVERLAP_ACCOUNTING:
+            print(f"{title} recorded the strict failure ledger. Strict gate remains open. Logs at {output}")
+        elif options.scope == OVERLAP_ISOLATED:
+            print(f"{title} recorded isolated results. {diagnostic} Logs at {output}")
+        else:
+            print(f"{title} preflight passed. Logs at {output}")
+    except KeyboardInterrupt:
+        if options.scope != OVERLAP_ISOLATED:
+            raise
+        print(f"{title} interrupted ({options.output}). {diagnostic}", file=sys.stderr)
+        return 1
     except (OSError, ValueError, native_tests.Rejected, subprocess.SubprocessError) as error:
-        print(f"{title} preflight failed ({options.output}): {error}", file=sys.stderr)
+        if options.scope == OVERLAP_ACCOUNTING:
+            print(f"{title} stopped ({options.output}). Strict gate remains open. {error}", file=sys.stderr)
+        elif options.scope == OVERLAP_ISOLATED:
+            print(f"{title} stopped ({options.output}). {diagnostic} {error}", file=sys.stderr)
+        else:
+            print(f"{title} preflight failed ({options.output}): {error}", file=sys.stderr)
         return 1
     return 0
 

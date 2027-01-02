@@ -13,8 +13,9 @@ import sys
 import tomllib
 
 from inventory import (HELD, HERE, LANES, LIVE, MAX_BYTES, MODEL, ROOT, VECTOR, VECTOR_SHA, Command, Input,
-                       Inventory, Rejected, _require, canonical_operand, check_modes, commands,
+                       Inventory, Rejected, _require, canonical_operand, commands,
                        environment, expected_inventory, inventory, live_commands, producers)
+import check_modes
 import proof_dispatch as dispatch
 
 from derive_inventory import HEX, PINS, canonical, decode, digest, model_runs, origin, reconstruct
@@ -121,7 +122,7 @@ def _build_slot(directory, target, *, capture=False):
 
 def build_command(compiler: Path, package: Path, mode: str, target: str,
                   slot: link_capture.Slot, inputs: tuple[Input, ...], extra: tuple[str, ...] = ()) -> Command:
-    _require(mode in ("none", "speed") and slot.binary.parent.name == mode,
+    _require(mode in check_modes.given(("none", "speed")) and slot.binary.parent.name == mode,
              f"wrong image build mode or directory: {mode!r}")
     expected_package, expected_slot = _build_slot(slot.binary.parent, target, capture=bool(extra))
     _require(package == expected_package and slot == expected_slot, "wrong image build package or slot")

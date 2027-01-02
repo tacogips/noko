@@ -11,10 +11,12 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from watchproof import check
+import check_modes
 from watchproof import inventory as ledger
 
 dispatch = check.dispatch
 ROOT = Path(__file__).resolve().parents[2]
+SPEED, = check_modes.given(("speed",))
 
 
 def private_file(path, raw):
@@ -155,11 +157,11 @@ class WatchPlanTests(unittest.TestCase):
     def test_modes_follow_check_modes_policy(self):
         with patch.dict("os.environ", {"ODIN_CHECK_RELEASE": ""}):
             with self.assertRaisesRegex(dispatch.Rejected, "invalid Watch mode"):
-                check.make_plan(replace(self.route, mode="speed"))
+                check.make_plan(replace(self.route, mode=SPEED))
         with patch.dict("os.environ", {"ODIN_CHECK_RELEASE": "1"}):
-            plan = check.make_plan(replace(self.route, mode="speed"))
-        self.assertTrue(all(c.mode == "speed" for c in plan.commands))
-        self.assertIn("speed", next(c for c in plan.commands if c.label == "public-delivery-sim-0").argv)
+            plan = check.make_plan(replace(self.route, mode=SPEED))
+        self.assertTrue(all(c.mode == SPEED for c in plan.commands))
+        self.assertIn(SPEED, next(c for c in plan.commands if c.label == "public-delivery-sim-0").argv)
 
     def test_missing_full_delivery_witness_identified(self):
         # A fake project interpreter path keeps this test portable across runner Pythons.
@@ -220,7 +222,7 @@ class WatchPlanTests(unittest.TestCase):
             emit.assert_called_once_with(check.PUBLIC_LINE, flush=True)
         check.revalidate_public("none", binary, trace, receipt)
         with self.assertRaisesRegex(dispatch.Rejected, "record changed"):
-            check.revalidate_public("speed", binary, trace, receipt)
+            check.revalidate_public(SPEED, binary, trace, receipt)
         private_file(receipt.with_suffix(".stderr"), b"late diagnostic")
         with self.assertRaisesRegex(dispatch.Rejected, "not silent"):
             check.revalidate_public("none", binary, trace, receipt)
@@ -308,3 +310,88 @@ class WatchPlanTests(unittest.TestCase):
                         check.mutation_verdict(name, "mutant", 1, different_site, b"")
                     with self.assertRaises(check.native_tests.Rejected):
                         check.mutation_verdict(name, "mutant", 0, failed, b"")
+
+    def test_original_and_added_runs_partition_each_directed_roster(self):
+        for cases, original, added, original_count, added_count in (
+            (ledger.DELIVERY, ledger.DELIVERY_ORIGINAL, ledger.DELIVERY_ADDED, 65, 39),
+            (ledger.REFILL, ledger.REFILL_ORIGINAL, ledger.REFILL_ADDED, 32, 25),
+        ):
+            self.assertEqual((len(original), len(added)), (original_count, added_count))
+            self.assertTrue(original.isdisjoint(added))
+            self.assertEqual(original | added, {name for name, _ in cases})
+        self.assertIn("Clock_claim_after_run", ledger.DELIVERY_ORIGINAL)
+        self.assertIn("Epoch_dispatch_refusal_projection_run", ledger.DELIVERY_ADDED)
+
+    def test_public_plan_readback_refuses_changed_command_before_reading(self):
+        label = "public-delivery-sim-79"
+        candidate = self.change_command(label, mode=SPEED)
+        with patch.object(check, "revalidate_public") as readback:
+            with self.assertRaisesRegex(dispatch.Rejected, label):
+                check.revalidate_public_plan(self.route, candidate)
+            readback.assert_not_called()
+
+    def test_public_plan_readback_checks_every_public_file(self):
+        cases = dict(ledger.DELIVERY)
+        commands = [c for c in self.plan.commands if c.label.startswith("public-")]
+        binary = private_file(self.route.public, b"synthetic replay executable")
+        call_args = []
+        with patch.object(check.subprocess, "run") as child, patch("builtins.print"):
+            child.return_value.returncode = 0
+            for command in commands:
+                mode, _, trace_arg, receipt_arg = command.argv[-4:]
+                trace, receipt = Path(trace_arg), Path(receipt_arg)
+                trace.parent.mkdir(parents=True, exist_ok=True)
+                rows = (cases[trace.name.removesuffix(".itf.json")]
+                        if trace.parent.name == "delivery-named" else 25)
+                seed_trace(trace, rows=rows)
+                check.observe_public(mode, binary, trace, receipt)
+                call_args.append((mode, binary, trace, receipt))
+        self.assertEqual(child.call_count, 184)
+        public = self.fixture / "public"
+        self.assertEqual(len(list(public.iterdir())), 4 * 184)
+
+        with (patch.object(check.subprocess, "run") as child,
+              patch.object(dispatch, "_open_new", side_effect=AssertionError("readback wrote a file")),
+              patch.object(check, "revalidate_public", wraps=check.revalidate_public) as readback):
+            check.revalidate_public_plan(self.route, self.plan)
+            self.assertEqual([call.args for call in readback.call_args_list], call_args)
+            child.assert_not_called()
+
+        last_receipt = call_args[-1][-1]
+        for suffix in (".json", ".outcome", ".stdout", ".stderr"):
+            path = last_receipt.with_suffix(suffix)
+            original = path.read_bytes()
+            with self.subTest(missing=suffix):
+                held = path.rename(self.root / "held")
+                try:
+                    with self.assertRaisesRegex(dispatch.Rejected, "unexpected inventory"):
+                        check.revalidate_public_plan(self.route, self.plan)
+                finally:
+                    held.rename(path)
+            with self.subTest(changed=suffix):
+                private_file(path, original + b"changed")
+                message = "record changed" if suffix in (".json", ".outcome") else "not silent"
+                try:
+                    with self.assertRaisesRegex(dispatch.Rejected, message):
+                        check.revalidate_public_plan(self.route, self.plan)
+                finally:
+                    private_file(path, original)
+
+        extra = private_file(public / "extra.stderr", b"")
+        with self.assertRaisesRegex(dispatch.Rejected, "unexpected inventory"):
+            check.revalidate_public_plan(self.route, self.plan)
+        extra.unlink()
+
+        previous_receipt = call_args[-2][-1]
+        last_bytes, previous_bytes = last_receipt.read_bytes(), previous_receipt.read_bytes()
+        private_file(last_receipt, previous_bytes)
+        private_file(previous_receipt, last_bytes)
+        with self.assertRaisesRegex(dispatch.Rejected, "record changed"):
+            check.revalidate_public_plan(self.route, self.plan)
+        private_file(last_receipt, last_bytes)
+        private_file(previous_receipt, previous_bytes)
+
+        with patch.dict("os.environ", {"ODIN_CHECK_RELEASE": "1"}):
+            speed = replace(self.route, mode=SPEED)
+            with self.assertRaisesRegex(dispatch.Rejected, "record changed"):
+                check.revalidate_public_plan(speed, check.make_plan(speed))

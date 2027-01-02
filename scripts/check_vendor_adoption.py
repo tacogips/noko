@@ -27,8 +27,9 @@ FOREIGN_IMPORT = re.compile(
 LIBRARY_HEAD = re.compile(r"\bgit\s+-C\s+['\x22]?vendor/[^\s'\x22]+['\x22]?\s+rev-parse\s+HEAD\b")
 REVISION_LITERAL = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{40}(?![0-9a-fA-F])")
 
-# Exact fixture bytes from d5d9b11e9ece5194c26104c3a6a0b1c85aba59b7
-# with the reviewed frozen PDF oracle insertion recorded below.
+# Fixture pins use d5d9b11e9ece5194c26104c3a6a0b1c85aba59b7 as their baseline.
+# Reviewed exceptions cover the frozen PDF oracle insertion and the Desk, Task,
+# and Watch test files from the mode repair.
 # Each pin binds the one-based (line, column) of every match and the SHA-256
 # of the whole file. The surrounding code is part of the pin because it
 # confines use of the retired path to an offline witness or a refusal case.
@@ -61,7 +62,7 @@ HISTORICAL_WITNESSES = {
     ),
     "tests/deskproof/test_check.py": (
         ((245, 32),),
-        "dfb0a63a82468a665d79e3054d578cea7472effcf50824fd577291470c2df119",
+        "24b30063208e26fdb07c9d6aee4ef88a0c31622c69b9d00fd741d526a7b4ae0d",
     ),
     "tests/desktop_image/test_offline_source_readers.py": (
         ((598, 20), (609, 27)),
@@ -86,11 +87,11 @@ HISTORICAL_WITNESSES = {
     ),
     "tests/taskproof/test_check.py": (
         ((161, 36), (173, 36)),
-        "0db9819242deb9af2f48c6edf7ee6d7f71cd3fad8ed09064ccb8237ecbebcf16",
+        "cdb44bb05922e04eb72c83b8fe7d0c604bb18e1038582c66a72d6117de39881e",
     ),
     "tests/watchproof/test_check.py": (
-        ((176, 27),),
-        "38926db90b3d7cf095ab56a806260b4a817753b09ce0e4869598b91a03f32563",
+        ((178, 27),),
+        "d979a82358328917e0ea64fedf9b1dde4066d4906ffd18c1b16317d998b36f7d",
     ),
 }
 

@@ -15,6 +15,7 @@ import sys
 OWNER = Path(__file__).resolve().parent
 sys.path.insert(0, str(OWNER.parent))
 import proof_dispatch as dispatch
+import check_modes
 import native_tests
 from watchproof import inventory as ledger
 
@@ -83,7 +84,7 @@ def make_plan(route: Route) -> Plan:
     """Construct frozen Dispatch values, including one public call per Delivery path."""
     for path in (route.checkout, route.directory, route.fixture, route.python, route.public, route.runhost):
         _path(path)
-    require(route.mode in dispatch.check_modes.select(("none", "speed")), "invalid Watch mode")
+    require(route.mode in check_modes.select(("none", "speed")), "invalid Watch mode")
     require(len({route.public, route.runhost, route.python}) == 3, "reused Watch executable")
     require(not route.fixture.is_relative_to(route.directory) and not route.directory.is_relative_to(route.fixture),
             "Watch fixtures and Dispatch products require separate roots")
@@ -342,7 +343,7 @@ def _public_inputs(binary, path):
 
 
 def _public_record(mode, binary, path, receipt, marks, status):
-    require(mode in ("none", "speed"), f"invalid public Delivery receipt mode: {mode}")
+    require(mode in check_modes.given(("none", "speed")), f"invalid public Delivery receipt mode: {mode}")
     stdout = dispatch._describe(receipt.with_suffix(".stdout"), private=True, empty=True)
     stderr = dispatch._describe(receipt.with_suffix(".stderr"), private=True, empty=True)
     return {"argv": [str(binary), str(path)], "mode": mode, "exit": status,
@@ -358,7 +359,7 @@ def _silent(record):
 
 def observe_public(mode: str, binary: Path, path: Path, receipt: Path):
     """Foreground callable for Dispatch. The parent owns the group and timeout."""
-    require(mode in ("none", "speed"), f"invalid public Delivery command mode: {mode}")
+    require(mode in check_modes.given(("none", "speed")), f"invalid public Delivery command mode: {mode}")
     dispatch._directory(receipt.parent)
     outcome = receipt.with_suffix(".outcome")
     stdout, stderr = receipt.with_suffix(".stdout"), receipt.with_suffix(".stderr")
@@ -386,3 +387,14 @@ def revalidate_public(mode: str, binary: Path, path: Path, receipt: Path):
     for path in (receipt, receipt.with_suffix(".outcome")):
         _, raw = dispatch._read(path, data=True, private=True, limit=64 * 1024)
         require(raw == dispatch._json(expected), f"public Delivery record changed: {path}")
+
+
+def revalidate_public_plan(route: Route, plan: Plan):
+    """Read back the exact public output tree for a completed Watch plan."""
+    validate_plan(route, plan)
+    calls = tuple(command.argv[-4:] for command in plan.commands if command.label.startswith("public-"))
+    names = tuple(Path(receipt).with_suffix(suffix).name for _, _, _, receipt in calls
+                  for suffix in (".json", ".outcome", ".stdout", ".stderr"))
+    dispatch._directory(route.fixture / "public", names)
+    for mode, binary, trace, receipt in calls:
+        revalidate_public(mode, Path(binary), Path(trace), Path(receipt))

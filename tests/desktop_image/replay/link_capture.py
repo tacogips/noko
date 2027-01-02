@@ -464,3 +464,175 @@ def _read_d(dep: bytes) -> tuple[Row, ...]:
     _require(len(dep) <= _D_LIMIT, "dependency data exceeds the log limit")
     _require(len(dep) == _D_LENGTH, "unexpected dependency witness length")
     return _read_d_rows(dep)
+
+
+# Stdout has its own object order, independent of the driver and D.
+_LOAD_OBJECT_SUFFIXES = tuple(b"""
+libc-1263a5ed0.o strconv_decimal-12639c7e0.o math_bits-12639cc30.o
+runtime-udivmod128-126399420.o slice-1263a4d90.o strconv-generic_float-12639a560.o
+runtime-os_specific-126396900.o compress_deflate-deflate$3-1263b5d40.o
+runtime-dynamic_map_internal-126394ad0.o compress_lzma-common$1-1263b6e80.o
+strconv-deprecated-12639a110.o compress_xz-1263ab510.o
+compress_deflate-deflate$6-1263b6a30.o runtime-print-1263971a0.o mem-12639dd70.o
+compress_filters-common-1263ac650.o compress_filters-swap-1263acaa0.o
+compress_deflate-common-1263a0440.o compress_deflate-deflate$2-1263b58f0.o
+runtime-core-126392400.o unicode-doc-12639d4d0.o compress_lzma-common$2-1263b72d0.o
+compress_lzma-common-1263aac70.o runtime-error_checks-126395370.o
+hash-crc32-1263a2b10.o desktopimage-12639ae00.o unicode-inrange-12639d920.o
+utf8-12639e610.o compress_deflate-deflate$4-1263b6190.o unix-1263a7460.o
+encoding_endian-1263acef0.o compress_bzip2-common-1263a9b30.o
+compress_bzip2-compress-1263a9f80.o os-12639ea60.o strconv-zmij-12639a9b0.o
+compress_lz4-1263aa3d0.o archive_tar-common-1263a8e40.o sha2-1263a19d0.o
+archive-1263a85a0.o xxhash-1263b2dd0.o posix-1263a33b0.o bytes-12639f750.o
+runtime-core_builtin-126392850.o runtime-default_temp_allocator_arena-126393990.o
+compress_filters-bcj2-1263ac200.o runtime-procs-1263975f0.o
+hash-adler32_arm64-1263a26c0.o runtime-os_specific_darwin-126396d50.o
+runtime-internal_i128-1263964b0.o compress_deflate-deflate$5-1263b65e0.o
+runtime-internal-126396060.o bufio-1263ad340.o strconv-zmij$2-1263b5050.o
+compress_deflate-deflate$1-1263b54a0.o runtime-default_allocators_nil-126393540.o
+runtime-internal$1-1263b7720.o runtime-random_generator_chacha8_simd128-126398b80.o
+fmt-fmt_os-12639c390.o main-126399870.o compress-12639fba0.o
+compress_deflate-deflate-1263a0890.o quint_odin-12639b250.o
+runtime-random_generator_chacha8-1263982e0.o hash-crc32_arm64-1263a2f60.o
+io-1263a1130.o strings-12639eeb0.o runtime-thread_management-126398fd0.o
+strconv-zmij$1-1263b4c00.o runtime-heap_allocator-1263957c0.o
+runtime-entry_unix-126394f20.o runtime-default_temporary_allocator-126393de0.o
+time-1263a6bc0.o sysinfo-1263b1840.o reflect-1263a8150.o utf16-12639f300.o
+compress_lzma-lzip-1263ab0c0.o fmt-doc-12639bf40.o crypto-1263a5a80.o math-1263a78b0.o
+simd_arm-1263b13f0.o runtime-heap_allocator_unix-126395c10.o builtin-12638f910.o
+""".split())
+_LOAD_MEMBERS = tuple(b"""
+trunctfbf2.c.o truncsfbf2.c.o truncxfbf2.c.o truncdfbf2.c.o extendbfsf2.c.o
+chkstk_darwin2.S.o chkstk_darwin.S.o outline_atomic_ldset8_5.S.o
+outline_atomic_ldset8_4.S.o outline_atomic_ldset8_3.S.o outline_atomic_ldset8_2.S.o
+outline_atomic_ldset8_1.S.o outline_atomic_ldset4_5.S.o outline_atomic_ldset4_4.S.o
+outline_atomic_ldset4_3.S.o outline_atomic_ldset4_2.S.o outline_atomic_ldset4_1.S.o
+outline_atomic_ldset2_5.S.o outline_atomic_ldset2_4.S.o outline_atomic_ldset2_3.S.o
+outline_atomic_ldset2_2.S.o outline_atomic_ldset2_1.S.o outline_atomic_ldset1_5.S.o
+outline_atomic_ldset1_4.S.o outline_atomic_ldset1_3.S.o outline_atomic_ldset1_2.S.o
+outline_atomic_ldset1_1.S.o outline_atomic_ldeor8_5.S.o outline_atomic_ldeor8_4.S.o
+outline_atomic_ldeor8_3.S.o outline_atomic_ldeor8_2.S.o outline_atomic_ldeor8_1.S.o
+outline_atomic_ldeor4_5.S.o outline_atomic_ldeor4_4.S.o outline_atomic_ldeor4_3.S.o
+outline_atomic_ldeor4_2.S.o outline_atomic_ldeor4_1.S.o outline_atomic_ldeor2_5.S.o
+outline_atomic_ldeor2_4.S.o outline_atomic_ldeor2_3.S.o outline_atomic_ldeor2_2.S.o
+outline_atomic_ldeor2_1.S.o outline_atomic_ldeor1_5.S.o outline_atomic_ldeor1_4.S.o
+outline_atomic_ldeor1_3.S.o outline_atomic_ldeor1_2.S.o outline_atomic_ldeor1_1.S.o
+outline_atomic_ldclr8_5.S.o outline_atomic_ldclr8_4.S.o outline_atomic_ldclr8_3.S.o
+outline_atomic_ldclr8_2.S.o outline_atomic_ldclr8_1.S.o outline_atomic_ldclr4_5.S.o
+outline_atomic_ldclr4_4.S.o outline_atomic_ldclr4_3.S.o outline_atomic_ldclr4_2.S.o
+outline_atomic_ldclr4_1.S.o outline_atomic_ldclr2_5.S.o outline_atomic_ldclr2_4.S.o
+outline_atomic_ldclr2_3.S.o outline_atomic_ldclr2_2.S.o outline_atomic_ldclr2_1.S.o
+outline_atomic_ldclr1_5.S.o outline_atomic_ldclr1_4.S.o outline_atomic_ldclr1_3.S.o
+outline_atomic_ldclr1_2.S.o outline_atomic_ldclr1_1.S.o outline_atomic_ldadd8_5.S.o
+outline_atomic_ldadd8_4.S.o outline_atomic_ldadd8_3.S.o outline_atomic_ldadd8_2.S.o
+outline_atomic_ldadd8_1.S.o outline_atomic_ldadd4_5.S.o outline_atomic_ldadd4_4.S.o
+outline_atomic_ldadd4_3.S.o outline_atomic_ldadd4_2.S.o outline_atomic_ldadd4_1.S.o
+outline_atomic_ldadd2_5.S.o outline_atomic_ldadd2_4.S.o outline_atomic_ldadd2_3.S.o
+outline_atomic_ldadd2_2.S.o outline_atomic_ldadd2_1.S.o outline_atomic_ldadd1_5.S.o
+outline_atomic_ldadd1_4.S.o outline_atomic_ldadd1_3.S.o outline_atomic_ldadd1_2.S.o
+outline_atomic_ldadd1_1.S.o outline_atomic_swp8_5.S.o outline_atomic_swp8_4.S.o
+outline_atomic_swp8_3.S.o outline_atomic_swp8_2.S.o outline_atomic_swp8_1.S.o
+outline_atomic_swp4_5.S.o outline_atomic_swp4_4.S.o outline_atomic_swp4_3.S.o
+outline_atomic_swp4_2.S.o outline_atomic_swp4_1.S.o outline_atomic_swp2_5.S.o
+outline_atomic_swp2_4.S.o outline_atomic_swp2_3.S.o outline_atomic_swp2_2.S.o
+outline_atomic_swp2_1.S.o outline_atomic_swp1_5.S.o outline_atomic_swp1_4.S.o
+outline_atomic_swp1_3.S.o outline_atomic_swp1_2.S.o outline_atomic_swp1_1.S.o
+outline_atomic_cas16_5.S.o outline_atomic_cas16_4.S.o outline_atomic_cas16_3.S.o
+outline_atomic_cas16_2.S.o outline_atomic_cas16_1.S.o outline_atomic_cas8_5.S.o
+outline_atomic_cas8_4.S.o outline_atomic_cas8_3.S.o outline_atomic_cas8_2.S.o
+outline_atomic_cas8_1.S.o outline_atomic_cas4_5.S.o outline_atomic_cas4_4.S.o
+outline_atomic_cas4_3.S.o outline_atomic_cas4_2.S.o outline_atomic_cas4_1.S.o
+outline_atomic_cas2_5.S.o outline_atomic_cas2_4.S.o outline_atomic_cas2_3.S.o
+outline_atomic_cas2_2.S.o outline_atomic_cas2_1.S.o outline_atomic_cas1_5.S.o
+outline_atomic_cas1_4.S.o outline_atomic_cas1_3.S.o outline_atomic_cas1_2.S.o
+outline_atomic_cas1_1.S.o arm_apple_sme_abi.s.o fp_mode.c.o emupac.cpp.o aarch64.c.o
+clear_cache.c.o gcc_personality_v0.c.o atomic_thread_fence.c.o atomic_signal_fence.c.o
+atomic_flag_test_and_set_explicit.c.o atomic_flag_test_and_set.c.o
+atomic_flag_clear_explicit.c.o atomic_flag_clear.c.o eprintf.c.o
+enable_execute_stack.c.o emutls.c.o umodti3.c.o umodsi3.c.o umoddi3.c.o udivti3.c.o
+udivsi3.c.o udivmodti4.c.o udivmodsi4.c.o udivmoddi4.c.o udivdi3.c.o ucmpti2.c.o
+ucmpdi2.c.o truncsfhf2.c.o truncdfsf2.c.o truncdfhf2.c.o subvti3.c.o subvsi3.c.o
+subvdi3.c.o subsf3.c.o subdf3.c.o powisf2.c.o powidf2.c.o popcountti2.c.o
+popcountsi2.c.o popcountdi2.c.o parityti2.c.o paritysi2.c.o paritydi2.c.o
+os_version_check.c.o negvti2.c.o negvsi2.c.o negvdi2.c.o negti2.c.o negsf2.c.o
+negdi2.c.o negdf2.c.o mulvti3.c.o mulvsi3.c.o mulvdi3.c.o multi3.c.o mulsf3.c.o
+mulsc3.c.o muloti4.c.o mulosi4.c.o mulodi4.c.o muldi3.c.o muldf3.c.o muldc3.c.o
+modti3.c.o modsi3.c.o moddi3.c.o lshrti3.c.o lshrdi3.c.o int_util.c.o floatuntisf.c.o
+floatuntidf.c.o floatunsisf.c.o floatunsidf.c.o floatundisf.c.o floatundidf.c.o
+floattisf.c.o floattidf.c.o floatsisf.c.o floatsidf.c.o floatdisf.c.o floatdidf.c.o
+fixunssfti.c.o fixunssfsi.c.o fixunssfdi.c.o fixunsdfti.c.o fixunsdfsi.c.o
+fixunsdfdi.c.o fixsfti.c.o fixsfsi.c.o fixsfdi.c.o fixdfti.c.o fixdfsi.c.o fixdfdi.c.o
+ffsti2.c.o ffssi2.c.o ffsdi2.c.o extendhfdf2.c.o extendhfsf2.c.o extendsfdf2.c.o
+divti3.c.o divsi3.c.o divsf3.c.o divsc3.c.o divmodti4.c.o divmodsi4.c.o divmoddi4.c.o
+divdi3.c.o divdf3.c.o divdc3.c.o ctzti2.c.o ctzsi2.c.o ctzdi2.c.o comparesf2.c.o
+comparedf2.c.o cmpti2.c.o cmpdi2.c.o clzti2.c.o clzsi2.c.o clzdi2.c.o bswapsi2.c.o
+bswapdi2.c.o ashrti3.c.o ashrdi3.c.o ashlti3.c.o ashldi3.c.o addvti3.c.o addvsi3.c.o
+addvdi3.c.o addsf3.c.o adddf3.c.o absvti2.c.o absvsi2.c.o absvdi2.c.o trunctfsf2.c.o
+trunctfhf2.c.o trunctfdf2.c.o multc3.c.o floatuntitf.c.o floatunsitf.c.o
+floatunditf.c.o floattitf.c.o floatsitf.c.o floatditf.c.o fixunstfti.c.o fixunstfsi.c.o
+fixunstfdi.c.o fixtfti.c.o fixtfsi.c.o fixtfdi.c.o extendsftf2.c.o extendhftf2.c.o
+extenddftf2.c.o divtc3.c.o comparetf2.c.o
+""".split())
+_LOAD_LENGTH = 60902
+
+
+@dataclass(frozen=True)
+class Load:
+    offset: int
+    path: Path
+    member: bytes | None
+
+
+def _load_entries() -> tuple[tuple[bytes, bytes | None], ...]:
+    lib = _D_SDK + b"/usr/lib/"
+    frameworks = _D_SDK + b"/System/Library/Frameworks/"
+    system_stubs = tuple((lib + b"system/" + stem + b".tbd", None) for stem in _D_SYSTEM_STEMS)
+    members = tuple((_D_ARCHIVE, member) for member in _LOAD_MEMBERS)
+    return (
+        *((_D_OBJECT_PREFIX + suffix, None) for suffix in _LOAD_OBJECT_SUFFIXES),
+        *members[:129],
+        (lib + b"libSystem.tbd", None),
+        *members[129:257],
+        (lib + b"libm.tbd", None),
+        *members[257:],
+        (frameworks + b"Foundation.framework/Foundation.tbd", None),
+        *system_stubs[:7],
+        (lib + b"libobjc.A.tbd", None),
+        *system_stubs[7:38],
+        (frameworks + b"CoreFoundation.framework/Versions/A/CoreFoundation.tbd", None),
+        system_stubs[38],
+    )
+
+
+_LOAD_ENTRIES = _load_entries()
+_LOAD_PAYLOADS = tuple(path if member is None else path + b"(" + member + b")"
+                       for path, member in _LOAD_ENTRIES)
+
+
+def _read_load_lines(stdout: bytes) -> tuple[Load, ...]:
+    """Walk L's fixed stdout lines after the caller checks type and extent."""
+    offset = 0
+    size = len(stdout)
+    offsets: list[int] = []
+    for expected in _LOAD_PAYLOADS:
+        end = offset + len(expected)
+        if end >= size:
+            raise Rejected(f"truncated load line at byte {offset}")
+        if not stdout.startswith(expected, offset):
+            raise Rejected(f"unexpected load payload at byte {offset}")
+        if stdout[end] != 0x0A:
+            raise Rejected(f"missing load LF at byte {end}")
+        offsets.append(offset)
+        offset = end + 1
+    _require(offset == size, "trailing load bytes")
+    # Only the exact absolute ASCII spellings above can reach Path.
+    return tuple(Load(start, Path(path.decode("ascii")), member)
+                 for start, (path, member) in zip(offsets, _LOAD_ENTRIES, strict=True))
+
+
+def _read_loads(stdout: bytes) -> tuple[Load, ...]:
+    """Read only the exact stdout channel of historical witness L."""
+    _require(type(stdout) is bytes, "load data must be exact bytes")
+    _require(len(stdout) <= _D_LIMIT, "load data exceeds the log limit")
+    _require(len(stdout) == _LOAD_LENGTH, "unexpected stdout witness length")
+    return _read_load_lines(stdout)

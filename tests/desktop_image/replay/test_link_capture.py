@@ -15,10 +15,14 @@ import unittest
 from unittest.mock import patch
 
 import check
+import check_modes
 from derive_inventory import digest
 from inventory import Command, Input, Rejected
 import link_capture
 import review_schema_v1 as schema
+
+
+CHECKED, SPEED = check_modes.given(("none", "speed"))
 
 
 REVISION = "1" * 40
@@ -193,6 +197,226 @@ class DependencyReaderTests(unittest.TestCase):
             link_capture._read_d(b"x" * len(self.raw))
 
 
+class LoadReaderTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Serialize the appendix tables independently of the reader's line
+        # schedule. The reviewed digest pins the complete synthetic fixture.
+        sdk = (b"/Applications/Xcode.app/Contents/Developer/Platforms/"
+               b"MacOSX.platform/Developer/SDKs/MacOSX27.3.sdk")
+        lib = sdk + b"/usr/lib/"
+        frameworks = sdk + b"/System/Library/Frameworks/"
+        archive = (b"/Applications/Xcode.app/Contents/Developer/Toolchains/"
+                   b"XcodeDefault.xctoolchain/usr/lib/clang/21/lib/darwin/libclang_rt.osx.a")
+        objects = (b"/Users/taco/noko-recovery-20261227-0838.1rUWluyB/finish-20261231/irimi183/"
+                   b".raven/imex189.AOQNG70T/witness/tmp/odin-6l4d2Q/link-closure-")
+        stubs = {
+            212: lib + b"libSystem.tbd",
+            341: lib + b"libm.tbd",
+            370: frameworks + b"Foundation.framework/Foundation.tbd",
+            378: lib + b"libobjc.A.tbd",
+            410: frameworks + b"CoreFoundation.framework/Versions/A/CoreFoundation.tbd",
+        }
+        system_ordinals = (*range(371, 378), *range(379, 410), 411)
+        stubs.update((ordinal, lib + b"system/" + stem + b".tbd")
+                     for ordinal, stem in zip(system_ordinals, link_capture._D_SYSTEM_STEMS, strict=True))
+        non_stubs = iter((
+            *(objects + suffix for suffix in link_capture._LOAD_OBJECT_SUFFIXES),
+            *(archive + b"(" + name + b")" for name in link_capture._LOAD_MEMBERS),
+        ))
+        cls.lines = tuple((stubs[ordinal] if ordinal in stubs else next(non_stubs)) + b"\n"
+                          for ordinal in range(1, 412))
+        cls.raw = b"".join(cls.lines)
+        cls.archive = archive
+        offsets = []
+        offset = 0
+        for line in cls.lines:
+            offsets.append(offset)
+            offset += len(line)
+        cls.offsets = tuple(offsets)
+
+    def test_pinned_stdout_decodes_all_paths_members_and_offsets(self):
+        self.assertEqual(len(self.raw), 60902)
+        self.assertEqual(digest(self.raw), "8a0aa4ffea5def43092be73202adae03e81bfed292b398395e23318695f998cf")
+        loads = link_capture._read_loads(self.raw)
+        self.assertIs(type(loads), tuple)
+        self.assertEqual(len(loads), 411)
+        self.assertTrue(all(type(load) is link_capture.Load for load in loads))
+        self.assertEqual(tuple(load.offset for load in loads), self.offsets)
+        checkpoints = {
+            1: 0, 82: 13255, 83: 13410, 211: 32962, 212: 33114, 213: 33235,
+            340: 51030, 341: 51168, 342: 51284, 369: 55054, 370: 55195,
+            377: 56134, 378: 56260, 379: 56381, 409: 60462, 410: 60597, 411: 60777,
+        }
+        for ordinal, offset in checkpoints.items():
+            self.assertEqual(loads[ordinal - 1].offset, offset, ordinal)
+        member_ordinals = (*range(83, 212), *range(213, 341), *range(342, 370))
+        self.assertEqual(tuple(ordinal for ordinal, load in enumerate(loads, 1)
+                               if load.member is not None), member_ordinals)
+        self.assertEqual(tuple(loads[ordinal - 1].member for ordinal in member_ordinals),
+                         link_capture._LOAD_MEMBERS)
+        self.assertEqual(len({load.member for load in loads if load.member is not None}), 285)
+        self.assertEqual(len({load.path for load in loads[:82]}), 82)
+        self.assertEqual(len({load.path for load in loads[369:]}), 42)
+        self.assertEqual(len({load.path for load in loads if load.member is None}), 126)
+        self.assertEqual({str(load.path).encode("ascii") for load in loads if load.member is not None},
+                         {self.archive})
+        self.assertTrue(loads[81].path.name.endswith("-builtin-12638f910.o"))
+        self.assertEqual(loads[211].path.name, "libSystem.tbd")
+        self.assertEqual(loads[340].path.name, "libm.tbd")
+        round_trip = []
+        for load in loads:
+            path = str(load.path).encode("ascii")
+            self.assertTrue(path.startswith(b"/"))
+            self.assertTrue(all(part not in (b"", b".", b"..") for part in path[1:].split(b"/")))
+            self.assertTrue(all(0x21 <= byte <= 0x7E for byte in path))
+            self.assertIsInstance(load.path, Path)
+            if load.member is not None:
+                self.assertIs(type(load.member), bytes)
+                path += b"(" + load.member + b")"
+            round_trip.append(path + b"\n")
+        self.assertEqual(tuple(round_trip), self.lines)
+
+    def test_every_proper_prefix_fails_at_both_length_and_cursor_guards(self):
+        for offset, line in zip(self.offsets, self.lines, strict=True):
+            for length in range(offset, offset + len(line)):
+                prefix = self.raw[:length]
+                with self.subTest(length=length):
+                    with self.assertRaisesRegex(Rejected, "^unexpected stdout witness length$"):
+                        link_capture._read_loads(prefix)
+                    with self.assertRaisesRegex(Rejected, f"^truncated load line at byte {offset}$"):
+                        link_capture._read_load_lines(prefix)
+
+    def test_every_byte_position_rejects_an_equal_length_mutation(self):
+        for start, line in zip(self.offsets, self.lines, strict=True):
+            for position, byte in enumerate(line):
+                offset = start + position
+                error = (f"missing load LF at byte {offset}" if position == len(line) - 1
+                         else f"unexpected load payload at byte {start}")
+                with self.subTest(offset=offset), self.assertRaisesRegex(Rejected, f"^{error}$"):
+                    link_capture._read_loads(self.raw[:offset] + bytes((byte ^ 1,)) + self.raw[offset + 1:])
+
+    def test_trailers_fail_at_both_length_and_eof_guards(self):
+        for trailer in (b"x", b"\0", b"\n", self.lines[0], self.lines[82], self.lines[-1]):
+            with self.subTest(trailer=trailer):
+                with self.assertRaisesRegex(Rejected, "^unexpected stdout witness length$"):
+                    link_capture._read_loads(self.raw + trailer)
+                with self.assertRaisesRegex(Rejected, "^trailing load bytes$"):
+                    link_capture._read_load_lines(self.raw + trailer)
+
+    def test_every_line_deletion_and_duplication_fails(self):
+        for offset, line in zip(self.offsets, self.lines, strict=True):
+            prefix, suffix = self.raw[:offset], self.raw[offset + len(line):]
+            for replacement in (b"", line * 2):
+                with self.subTest(offset=offset, replacement=replacement):
+                    with self.assertRaisesRegex(Rejected, "^unexpected stdout witness length$"):
+                        link_capture._read_loads(prefix + replacement + suffix)
+
+    def test_equal_length_permutations_and_duplicate_replacements_fail(self):
+        # Adjacent exchanges include both directions around the embedded stubs
+        # and each transition between objects, members, and SDK stubs.
+        for index in range(len(self.lines) - 1):
+            left, right = self.lines[index:index + 2]
+            start = self.offsets[index]
+            end = start + len(left) + len(right)
+            with self.subTest(exchange=index + 1), self.assertRaisesRegex(
+                    Rejected, f"^unexpected load payload at byte {start}$"):
+                link_capture._read_loads(self.raw[:start] + right + left + self.raw[end:])
+        for replaced, copied in ((8, 13), (83, 84), (371, 374)):
+            old, duplicate = self.lines[replaced - 1], self.lines[copied - 1]
+            self.assertEqual(len(old), len(duplicate))
+            start = self.offsets[replaced - 1]
+            with self.subTest(replaced=replaced), self.assertRaisesRegex(
+                    Rejected, f"^unexpected load payload at byte {start}$"):
+                link_capture._read_loads(self.raw[:start] + duplicate + self.raw[start + len(old):])
+
+    def test_malformed_line_framing_and_members_reach_the_cursor(self):
+        member = self.lines[82]
+        for ordinal, replacement, wrong_lf in (
+            (1, b"\n", False),
+            (1, self.lines[0][:-1] + b"\r\n", True),
+            (1, self.lines[0][:-1], True),
+            (2, b"\n" + self.lines[1], False),
+            (1, self.lines[0][:15] + b"\n", False),
+            (1, self.lines[0].replace(b".o\n", b"\0\n"), False),
+            (83, self.archive + b"\n", False),
+            (83, self.archive + b"()\n", False),
+            (83, member.replace(b"(", b" ("), False),
+            (83, member.replace(b"(", b"["), False),
+            (83, member.replace(b")", b"]"), False),
+            (83, member.replace(b")", b""), False),
+            (83, member.replace(b"trunctfbf2.c.o", b"trunctfbf2.c.x"), False),
+            (83, member.replace(b"(trunc", b"(dir/trunc"), False),
+            (83, member[:-1] + b" ", True),
+            (212, b"/opt/homebrew/lib/libSystem.tbd\n", False),
+            (212, b"/usr/local/lib/libSystem.tbd\n", False),
+        ):
+            start = self.offsets[ordinal - 1]
+            end = start + len(self.lines[ordinal - 1])
+            error = (f"missing load LF at byte {end - 1}" if wrong_lf
+                     else f"unexpected load payload at byte {start}")
+            data = self.raw[:start] + replacement + self.raw[end:]
+            with self.subTest(ordinal=ordinal, replacement=replacement):
+                with self.assertRaisesRegex(Rejected, f"^{error}$"):
+                    link_capture._read_load_lines(data)
+                outer_error = error if len(data) == len(self.raw) else "unexpected stdout witness length"
+                with self.assertRaisesRegex(Rejected, f"^{outer_error}$"):
+                    link_capture._read_loads(data)
+
+    def test_raw_aliases_refuse_before_path_construction(self):
+        first = self.lines[0]
+        stub = self.lines[409]
+        system = self.lines[211]
+        with patch.object(link_capture, "Path", side_effect=AssertionError("constructed a Path")):
+            for ordinal, alias in (
+                (1, first[1:]),
+                (1, b"/" + first),
+                (1, first.replace(b"/tmp/", b"/./tmp/")),
+                (1, first.replace(b"/tmp/", b"/alias/../tmp/")),
+                (1, first.replace(b"/tmp/", b"//tmp/")),
+                (1, first[:-1] + b"/\n"),
+                (1, first.replace(b"/Users/", b"/users/")),
+                (1, first.replace(b"/Users/", b"/Users\t/")),
+                (1, first.replace(b"/odin-6l4d2Q/", b"/odin-6l4d2R/")),
+                (1, first.replace(b"libc-", b"%6cibc-")),
+                (1, first.replace(b"libc-", b"\xffibc-")),
+                (1, b'"' + first[:-1] + b'"\n'),
+                (212, system.replace(b"/MacOSX27.3.sdk/", b"/MacOSX.sdk/")),
+                (212, self.lines[340]),  # libm is a distinct spelling.
+                (410, stub.replace(b"/Versions/A/", b"/Versions/./")),
+                (410, stub.replace(b"/Versions/A/", b"/Versions/Current/")),
+            ):
+                start = self.offsets[ordinal - 1]
+                end = start + len(self.lines[ordinal - 1])
+                data = self.raw[:start] + alias + self.raw[end:]
+                cursor_error = (f"missing load LF at byte {end - 1}" if alias == first[:-1] + b"/\n"
+                                else f"unexpected load payload at byte {start}")
+                with self.subTest(ordinal=ordinal, alias=alias):
+                    with self.assertRaisesRegex(Rejected, f"^{cursor_error}$"):
+                        link_capture._read_load_lines(data)
+                    error = cursor_error if len(alias) == end - start else "unexpected stdout witness length"
+                    with self.assertRaisesRegex(Rejected, f"^{error}$"):
+                        link_capture._read_loads(data)
+
+    def test_exact_type_and_size_guards_and_in_bound_garbage(self):
+        class BytesSubclass(bytes):
+            pass
+
+        for data in (bytearray(self.raw), memoryview(self.raw), BytesSubclass(self.raw), "", None):
+            with self.subTest(kind=type(data)), self.assertRaisesRegex(Rejected, "^load data must be exact bytes$"):
+                link_capture._read_loads(data)
+        limit = 16 * 1024 * 1024
+        self.assertEqual(check.LOG_LIMIT, limit)
+        for size, error in ((0, "unexpected stdout witness length"),
+                            (limit - 1, "unexpected stdout witness length"),
+                            (limit, "unexpected stdout witness length"),
+                            (limit + 1, "load data exceeds the log limit")):
+            with self.subTest(size=size), self.assertRaisesRegex(Rejected, f"^{error}$"):
+                link_capture._read_loads(b"x" * size)
+        with self.assertRaisesRegex(Rejected, "^unexpected load payload at byte 0$"):
+            link_capture._read_loads(b"x" * len(self.raw))
+
+
 class OwnerCommandTests(unittest.TestCase):
     def test_owner_plan_matches_original_commands_in_both_policies(self):
         with tempfile.TemporaryDirectory(prefix="image-command-") as scratch:
@@ -215,7 +439,7 @@ class OwnerCommandTests(unittest.TestCase):
             def old_factory(compiler, package, mode, target, slot, inputs):
                 return original_build(check.ROOT, compiler, slot.binary.parent, mode, target, inputs)
 
-            for release, modes in (("", ("none",)), ("1", ("none", "speed"))):
+            for release, modes in (("", ("none",)), ("1", (CHECKED, SPEED))):
                 with self.subTest(release=release), patch.dict(os.environ, ODIN_CHECK_RELEASE=release):
                     review = {
                         "builds": {"compiler": compiler_pin, "toolchain": [compiler_pin],
@@ -422,6 +646,7 @@ class CaptureTests(unittest.TestCase):
         self.popen = self.enterContext(patch.object(subprocess, "Popen", side_effect=self.child))
         self.kill = self.enterContext(patch.object(os, "killpg"))
         self.enterContext(patch.dict(os.environ, ODIN_CHECK_RELEASE=""))
+        self.expected_modes = ["none"]
         self.new_capture()
 
     def new_capture(self, *, mode="none", target="replay", fault=None):
@@ -476,7 +701,7 @@ class CaptureTests(unittest.TestCase):
         request = json.loads((self.folder / "request.json").read_bytes())
         self.assertFalse(request["accepted"])
         self.assertEqual((request["revision"], request["raven"]), (REVISION, RAVEN))
-        self.assertEqual(request["modes"], list(check.check_modes.select(("none", "speed"))))
+        self.assertEqual(request["modes"], self.expected_modes)
         self.assertEqual(request["slotBefore"]["entries"], [])
         self.assertEqual(request["absentOutputs"], [str(path) for path in (*expected.outputs, dep)])
         command = asdict(expected) | {"argv": argv, "env": tuple(expected_env.items()),
@@ -621,7 +846,7 @@ class CaptureTests(unittest.TestCase):
             self.dirty = True
             self.capture()
         self.dirty = False
-        for mode in ("unknown", "speed"):
+        for mode in ("unknown", SPEED):
             self.new_capture(mode=mode)
             with self.assertRaisesRegex(Rejected, "unknown capture mode"):
                 self.capture()
@@ -671,7 +896,8 @@ class CaptureTests(unittest.TestCase):
 
     def test_success_all_targets_and_modes_and_raw_retention(self):
         with patch.dict(os.environ, ODIN_CHECK_RELEASE="1"):
-            for mode in ("none", "speed"):
+            self.expected_modes = [CHECKED, SPEED]
+            for mode in (CHECKED, SPEED):
                 for target, fault in zip(TARGETS, (None, "retained", "deleted"), strict=True):
                     with self.subTest(mode=mode, target=target):
                         self.new_capture(mode=mode, target=target, fault=fault)
