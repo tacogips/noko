@@ -118,7 +118,7 @@ lv_damage :: proc(t: ^testing.T, root, suffix: string) -> bool {
 // The definition text lives in the test's temporary allocator.
 @(private = "file")
 lv_hex :: proc(t: ^testing.T, digest: [32]u8) -> (string, bool) {
-	digits :: "0123456789abcdef"
+	digits := "0123456789abcdef"
 	out, err := make([]u8, 2 * len(digest), context.temp_allocator)
 	if !testing.expect(t, err == nil, "cannot allocate fixture definition") { return "", false }
 	for b, i in digest {
@@ -156,6 +156,16 @@ Lv_Answer :: struct {
 	cause:  runhost.Loop_Reason,
 }
 
+// Execute owns settlement. Release a leftover reader only to unwind a failed test.
+@(private = "file")
+lv_require_released_reader :: proc(t: ^testing.T, server: ^Loop_Server) {
+	handle := server.handle
+	if handle == nil { return }
+	testing.expect(t, handle == nil, "loop request left a store reader open")
+	server.handle = nil
+	testing.expect(t, server.source.close(server.source.ctx, handle), "cannot close leftover loop reader")
+}
+
 // One request through a fresh server, session and source.
 @(private = "file")
 lv_ask :: proc(
@@ -169,8 +179,7 @@ lv_ask :: proc(
 	source := Loop_Source{ctx = &probe, open = lv_open, load = lv_load, confirm = lv_confirm, close = lv_close}
 	if !testing.expect(t, loop_server_init(server, w.root, w.definition, ids, revisions, source, context.allocator),
 		"server init") { return {} }
-	// Unwind a reader only if the request failed to settle it.
-	defer if server.handle != nil { loop_settle(server, false) }
+	defer lv_require_released_reader(t, server)
 	server.uid += uid_skew
 	testing.expect(t, loop_server_mount_ok(server))
 	testing.expect(t, rs.rs_prepare(&server.session, true) && rs.rs_bind(&server.session, true))
@@ -480,7 +489,7 @@ loop_both_diff_directions_refuse_and_allocation_failure_publishes_nothing :: pro
 		defer free(server)
 		if !testing.expect(t, loop_server_init(server, w.root, w.definition, {2}, {w.rev2}, loop_store_source(),
 			mem.Allocator{lv_budget_proc, &budget}), "server init") { return }
-		defer if server.handle != nil { loop_settle(server, false) }
+		defer lv_require_released_reader(t, server)
 		testing.expect(t, loop_server_mount_ok(server))
 		testing.expect(t, rs.rs_prepare(&server.session, true) && rs.rs_bind(&server.session, true))
 		testing.expect(t, rs.rs_begin(&server.session) && rs.rs_identify(&server.session, true))

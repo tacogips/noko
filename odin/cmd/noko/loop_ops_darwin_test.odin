@@ -71,8 +71,8 @@ loop_ops_reads_only_bounded_regular_files :: proc(t: ^testing.T) {
 	loop_ops_fixture_release_read(none)
 
 	for refused in ([]string{string(clink), string(cfifo), dir, "/nonexistent/loop-ops"}) {
-		data, read := loop_ops_read_file(refused, context.allocator)
+		refused_data, read := loop_ops_read_file(refused, context.allocator)
 		testing.expectf(t, !read, "%s was read", refused)
-		loop_ops_fixture_release_read(data)
+		loop_ops_fixture_release_read(refused_data)
 	}
 }
